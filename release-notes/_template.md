@@ -16,16 +16,16 @@ The text below becomes the body of the GitHub release. The workflow adds the fin
 
 Short description. [#0](https://github.com/ReticentEclectic/checkbox-style-menu/issues/0)
 
-- 
+-
 
 ## Improvements
 
-- 
+-
 
 ## What's Fixed
 
-- 
+-
 
 ## Documentation
 
-- 
+-
