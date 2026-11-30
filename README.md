@@ -3,7 +3,7 @@
 
 Provides an intuitive menu for quickly changing checkbox styles in [Obsidian](https://obsidian.md)
 
-This fork retains ReticentEclectic's original plugin and license. Version 1.3.1 adds reading-view menus and fixes stale menu/overlay lifetimes. See [validation and known limits](VALIDATION.md).
+This fork retains ReticentEclectic's original plugin and license. Version 1.4.1 merges upstream 1.4.0 while retaining reading-view menus and stale menu/overlay fixes. See [validation and known limits](VALIDATION.md).
 
 ![Style Change Demo](https://github.com/user-attachments/assets/99900dee-997c-443f-a554-283395572d46)
 
@@ -74,6 +74,13 @@ Choose your preferred method in settings:
 - **Right-click**: Right-click a checkbox to open the menu
 - **Hotkey**: Assign a custom keyboard shortcut in **Settings → Hotkeys**
 
+### Cycling Without the Menu
+
+The **Cycle checkbox status** command works like Obsidian's built-in **Toggle checkbox status**, but follows your [custom checkbox cycle](#custom-checkbox-cycle) when it's enabled. Bind it in **Settings → Hotkeys** for keyboard-only use.
+
+- **On a checkbox:** advances it to the next state in place, with no menu. Without a custom cycle, it toggles between unchecked and checked
+- **On a list item or plain line:** creates a checkbox (`- text` → `- [ ] text`, `text` → `- [ ] text`)
+
 ### Desktop
 
 1. **Long-press** a checkbox
@@ -113,9 +120,9 @@ By default, clicking a checkbox toggles between unchecked (`[ ]`) and checked (`
 ### Enabling a Custom Cycle
 
 1. Go to plugin settings and toggle on **Custom checkbox cycle**
-2. Tap any state in the cycle to open a scroll-snap picker and reassign it
+2. Tap any state in the cycle to reassign it
 3. Tap **+ Add** to add another state (a state can only appear once in the cycle)
-4. Once the cycle has 3 or more states, a remove (×) button appears on each one
+4. Once the cycle has 3 or more states, a remove (×) button appears on each one to remove it
 
 Clicking a checkbox now steps through your states in order, wrapping back to the first state after the last.
 
@@ -125,7 +132,7 @@ Clicking a checkbox now steps through your states in order, wrapping back to the
 
 ## Compatibility
 
-- **Obsidian Version**: Requires Obsidian 1.1.0 or later (reading-view writes use `Vault.process`)
+- **Obsidian Version**: Requires Obsidian 1.4.4 or later
 - **Platforms**: Desktop and Mobile
 - **Note Types**: Works with any note containing markdown checkboxes
 - **Views**: Long-press and right-click menus work in Live Preview and Reading view. Raw Source mode has no rendered checkbox targets. The cursor hotkey requires a Live Preview checkbox.

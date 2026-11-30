@@ -25,7 +25,40 @@ module.exports = async function checkboxRegression(app, scenario = 'editor') {
     await leaf.openFile(file, { state: { mode: 'source' } });
     await pause(25);
     const v = leaf.view;
+    v.editor.focus();
     v.editor.cm.dispatch({});
+    if (scenario === 'command') {
+        const command = app.commands.commands['checkbox-style-menu:cycle-checkbox-status'];
+        assert(typeof command?.editorCallback === 'function', 'Cycle command not registered');
+        const cases = [
+            ['- [ ] Task', '- [x] Task'],
+            ['* [ ] Task', '* [x] Task'],
+            ['+ [x] Task', '+ [ ] Task'],
+            ['2) [ ] Task', '2) [x] Task'],
+            ['> - [ ] Quote', '> - [x] Quote'],
+            ['  - [ ] Nested', '  - [x] Nested'],
+            ['Task', '- [ ] Task'],
+            ['* Task', '* [ ] Task'],
+            ['2) Task', '2) [ ] Task'],
+            ['> Task', '> - [ ] Task'],
+            ['Description - [x] text', '- [ ] Description - [x] text']
+        ];
+        for (const [before, expected] of cases) {
+            v.editor.setValue(before);
+            v.editor.setCursor({ line: 0, ch: before.length });
+            command.editorCallback(v.editor, v);
+            assert(v.editor.getValue() === expected, `Command mismatch: ${before}`);
+        }
+        p.settings.cycleEnabled = true;
+        p.settings.cycleStates = [' ', '/', '!'];
+        v.editor.setValue('+ [/] Task');
+        v.editor.setCursor({ line: 0, ch: 8 });
+        command.editorCallback(v.editor, v);
+        assert(v.editor.getValue() === '+ [!] Task', 'Custom cycle failed');
+        assert(v.editor.getCursor().ch === 8, 'Cycle moved cursor');
+        p.settings.cycleEnabled = false;
+        return { scenario, passed: cases.length + 1 };
+    }
     if (scenario === 'editor') {
         const results = [];
         for (const trigger of ['right-click', 'long-press']) {

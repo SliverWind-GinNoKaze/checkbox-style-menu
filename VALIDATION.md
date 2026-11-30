@@ -1,4 +1,16 @@
-# Checkbox Style Menu 1.3.1
+# Checkbox Style Menu validation
+
+## 1.4.1 — 2026-11-30
+
+- Merged upstream 1.4.0 (`1a151a8`) into this fork; retained Reading-view support and menu lifetime fixes.
+- Adapted the new keyboard command to the shared anchored task-marker parser. Preserved the upstream minimum Obsidian version of 1.4.4.
+- Build, lint, and the 18 marker tests passed.
+- In an independent empty Obsidian 1.15.1 vault: 12 command cases passed (default/custom cycles, cursor preservation, task creation, alternate list markers, quotes, and descriptions containing checkbox-like text).
+- Existing single-plugin runtime scenarios passed: 12 editor interaction cases, 2 lifecycle cases, and 6 Reading-view mappings.
+- With Multistate Checkboxes 1.0.9 and Tasks 8.7.0 enabled, the 12 command cases and 6 Reading-view mappings passed. The combined editor pointer replay could not finish: after source updates in the offscreen test window, rendered checkbox inputs were unavailable to the harness. This is an incomplete integration check, not a passing result; no production-note pointer tests were run.
+- No physical mobile-device tests or testing on Obsidian 1.4.4 itself. The original intermittent failure remains subject to the event-replay limits documented below.
+
+## 1.3.1 — 2026-11-25
 
 ## Changes
 
