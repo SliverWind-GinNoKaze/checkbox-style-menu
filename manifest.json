@@ -1,8 +1,8 @@
 {
 	"id": "checkbox-style-menu",
 	"name": "Checkbox Style Menu",
-	"version": "1.4.1",
-	"minAppVersion": "1.4.4",
+	"version": "1.10.0",
+	"minAppVersion": "1.13.0",
 	"description": "Provides an intuitive menu for quickly changing checkbox styles.",
 	"author": "ReticentEclectic",
 	"authorUrl": "https://github.com/ReticentEclectic",

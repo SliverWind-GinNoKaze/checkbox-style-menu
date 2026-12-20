@@ -1,7 +1,5 @@
-import { registerReadingCheckboxes } from './reading-mode';
-import { taskMarker, CheckboxMenuHost } from './task-markdown';
-import { Plugin, MarkdownRenderer, MarkdownRenderChild, PluginSettingTab, App, Setting, SliderComponent, TextComponent, Editor, MarkdownView, MarkdownFileInfo, setTooltip, Platform, Notice, debounce } from 'obsidian';
-import { EditorView, ViewPlugin, ViewUpdate } from '@codemirror/view';
+import { Plugin, MarkdownRenderer, MarkdownRenderChild, MarkdownPostProcessorContext, TFile, PluginSettingTab, App, Setting, ToggleComponent, SettingDefinition, SettingDefinitionItem, Editor, MarkdownView, MarkdownFileInfo, setTooltip, Platform, Notice, debounce } from 'obsidian';
+import { EditorView, ViewPlugin } from '@codemirror/view';
 import { StateField, StateEffect } from '@codemirror/state';
 import { createPopper, Instance as PopperInstance, Placement } from '@popperjs/core';
 import { 
@@ -9,11 +7,11 @@ import {
     shouldUseClickForToggle, 
     maybeShowTasksNotice,
     applyStyleViaClick,
-    logCompatibilityDecision,
     validateAndFixCompatibilitySettings,
     createCompatibilityWatcher,
     getTasksCompatibilityUIInfo
 } from './plugin-compatibility';
+import { resolveTaskLine, replaceTaskSymbol, taskMarker } from './reading-source';
 
 /**
  * INTERFACES AND TYPES
@@ -35,7 +33,7 @@ interface CheckboxStyleSettings {
 
 /** Internal state for tracking user interactions (mouse/touch events) */
 interface WidgetState {
-    timer: NodeJS.Timeout | null;    // Timer for long-press detection
+    timer: number | null;            // Timer for long-press detection
     lastTarget: HTMLElement | null;  // Last checkbox element that was pressed
     touchStart?: {                   // Touch gesture tracking data
         x: number; 
@@ -44,7 +42,6 @@ interface WidgetState {
     };
     cycleTarget: HTMLElement | null;    // Checkbox mousedown'd while the click-cycle is enabled
     cycleWasLongPress: boolean;         // Whether that mousedown escalated into a long-press
-    pressPos?: number;                 // Survives checkbox DOM replacement / 跨 DOM 重建保留位置
 }
 
 /**
@@ -178,6 +175,14 @@ const getNextCycleSymbol = (current: string, cycle: string[]): string => {
     return cycle[(idx + 1) % cycle.length];
 };
 
+interface CheckboxAccess {
+    read(): string | null;
+    write(symbol: string): void | Promise<void>;
+    click(): void | Promise<void>;
+    hide(): void;
+    container: HTMLElement;
+}
+
 /**
  * Writes a single checkbox symbol directly into the document at the given position.
  * Standalone counterpart to CheckboxStyleWidget.applyCheckboxStyleDirect, used by the
@@ -186,11 +191,10 @@ const getNextCycleSymbol = (current: string, cycle: string[]): string => {
  */
 const writeCheckboxSymbolAtPos = (view: EditorView, pos: number, symbol: string): boolean => {
     const line = view.state.doc.lineAt(pos);
-    const match = taskMarker(line.text);
-    if (!match) return false;
+    const marker = taskMarker(line.text);
+    if (!marker) return false;
 
-    const startIndex = match.offset;
-    const from = line.from + startIndex;
+    const from = line.from + marker.offset;
 
     view.dispatch({
         changes: { from, to: from + 1, insert: symbol }
@@ -231,11 +235,10 @@ class OverlayManager {
     create(checkbox: HTMLElement): HTMLElement {
         this.remove(); // Clean up any existing overlay
         
-        const editorContainer = checkbox.closest('.cm-editor, .markdown-preview-view') ?? checkbox.ownerDocument.body;
+        const editorContainer = checkbox.closest('.cm-editor')!;
         
         // Create overlay with same dimensions as checkbox
-        this.overlayElement = checkbox.ownerDocument.createElement('div');
-        this.overlayElement.className = 'checkbox-overlay';
+        this.overlayElement = createDiv({ cls: 'checkbox-overlay' });
         
         Object.assign(this.overlayElement.style, {
             position: 'absolute',
@@ -340,10 +343,10 @@ class OverlayManager {
             // This allows the scroll to pass through to the editor beneath
             const throttledHandler = throttle(() => {
                 if (this.overlayElement) {
-                    this.overlayElement.style.pointerEvents = 'none';
-                    setTimeout(() => {
+                    this.overlayElement.addClass('is-scroll-passthrough');
+                    window.setTimeout(() => {
                         if (this.overlayElement) {
-                            this.overlayElement.style.pointerEvents = 'auto';
+                            this.overlayElement.removeClass('is-scroll-passthrough');
                         }
                     }, 10);
                 }
@@ -371,7 +374,7 @@ class OverlayManager {
         const editorContainer = this.overlayElement.closest('.cm-editor');
         if (editorContainer) {
             const updateOverlay = throttle(() => {
-                this.popperInstance?.update();
+                void this.popperInstance?.update();
             }, 16);
             
             editorContainer.addEventListener('scroll', updateOverlay, { signal, passive: true });
@@ -403,7 +406,7 @@ class OverlayManager {
 class CheckboxStyleWidget {
     private menuElement: HTMLElement | null = null;
     private popperInstance: PopperInstance | null = null;
-    private menuTimeout: NodeJS.Timeout | null = null;
+    private menuTimeout: number | null = null;
     private abortController: AbortController | null = null;
     private cleanupScrollIndicators?: () => void;
     private destroyed = false;
@@ -412,35 +415,27 @@ class CheckboxStyleWidget {
     constructor(
         private plugin: CheckboxStyleMenuPlugin, 
         private targetElement: HTMLElement,  // The checkbox DOM element
-        private triggeredBy: 'long-press' | 'right-click' | 'hotkey' // How the menu was triggered
+        private triggeredBy: 'long-press' | 'right-click' | 'hotkey',
+        private access: CheckboxAccess
     ) {}
 
     /** Main entry point: creates and displays the style menu */
-    async show(view: CheckboxMenuHost) {
-        try {
-            await this.createMenu();
-        } catch (error) {
-            if (!this.destroyed) {
-                console.error("Checkbox Style Menu: Menu rendering failed", error);
-                this.hide(view);
-            }
-            return;
-        }
-        if (this.destroyed || !this.targetElement.isConnected) {
-            this.hide(view);
-            return;
-        }
+    async show() {
+        await this.createMenu();
+        if (this.destroyed || !this.menuElement || !this.targetElement.isConnected) return;
         this.setupPopper();           // Position the menu relative to checkbox
         this.setupScrollIndicators(); // Add scroll hints for mobile horizontal scrolling
-        this.setupEventListeners(view);
-        this.startDismissTimeout(view, Platform.isMobile ? 3000 : 2000); // Auto-hide timer
+        this.setupEventListeners();
+        this.startDismissTimeout(Platform.isMobile ? 3000 : 2000); // Auto-hide timer
     }
 
     /** Hides the menu and cleans up all resources */
-    hide(view: CheckboxMenuHost) {
-        if (this.destroyed) return;
+    hide() {
+        if (this.destroyed || !this.menuElement) return;
         this.cleanup();
-        view.dismiss();
+        // Remove any orphaned tooltips that might still be showing
+        activeDocument.querySelectorAll('.tooltip, [class*="tooltip"]').forEach(el => el.remove());
+        this.access.hide();
     }
 
     /**
@@ -448,9 +443,11 @@ class CheckboxStyleWidget {
      * Uses Obsidian's markdown renderer to ensure consistent checkbox appearance
      */
     private async createMenu() {
-        this.menuElement = this.targetElement.ownerDocument.createElement('div');
-        this.menuElement.className = 'checkbox-style-menu-widget';
-        this.menuElement.setAttribute('role', 'menu'); // Accessibility
+        if (this.destroyed) return;
+        this.menuElement = createDiv({
+            cls: 'checkbox-style-menu-widget',
+            attr: { role: 'menu' } // Accessibility
+        });
 
         // Get only the styles that are enabled in settings
         const enabledStyles = this.plugin.getEnabledStyles();
@@ -461,9 +458,9 @@ class CheckboxStyleWidget {
         }
         
         // Append to editor container to ensure proper positioning context
-        if (this.destroyed || !this.menuElement || !this.targetElement.isConnected) return;
-        const editorContainer = this.targetElement.closest('.cm-editor, .markdown-preview-view') ?? this.targetElement.ownerDocument.body;
-        editorContainer.appendChild(this.menuElement);
+        if (!this.destroyed && this.menuElement && this.targetElement.isConnected) {
+            this.access.container.appendChild(this.menuElement);
+        }
     }
 
     /**
@@ -563,7 +560,7 @@ class CheckboxStyleWidget {
 
         // Updates the visibility of left/right scroll indicators
         const updateScrollIndicators = () => {
-            requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
                 if (!ul || !this.menuElement) return; // Ensure elements still exist
                 
                 const { scrollLeft, scrollWidth, clientWidth } = ul;
@@ -577,7 +574,7 @@ class CheckboxStyleWidget {
         };
 
         // Initial check after DOM settles
-        setTimeout(updateScrollIndicators, 50);
+        window.setTimeout(updateScrollIndicators, 50);
 
         // Debounced scroll updates for performance
         const debouncedScrollUpdate = debounce(updateScrollIndicators, 16);
@@ -603,20 +600,16 @@ class CheckboxStyleWidget {
 
         // Create markdown list of checkboxes
         const markdown = enabledStyles.map(style => `- [${style.symbol}] `).join('\n');
-        const menuElement = this.menuElement;
-        const renderChild = new MarkdownRenderChild(menuElement);
+        const renderChild = new MarkdownRenderChild(this.menuElement);
         this.renderChild = renderChild;
         this.plugin.addChild(renderChild);
         
         // Let Obsidian render the markdown (creates proper checkbox elements)
-        await MarkdownRenderer.render(this.plugin.app, markdown, menuElement, '', renderChild);
-        // Rendering may finish after dismissal. / 关闭后异步渲染不得复活菜单。
+        await MarkdownRenderer.render(this.plugin.app, markdown, this.menuElement, '', renderChild);
         if (this.destroyed) return;
 
         // Add metadata and tooltips to each rendered list item
-        this.menuElement.querySelectorAll('li').forEach((li, index) => {
-            li.setAttribute('data-style-symbol', enabledStyles[index].symbol);
-            li.setAttribute('aria-label', enabledStyles[index].description);
+        this.menuElement?.querySelectorAll('li').forEach((li, index) => {
             li.setAttribute('data-style-index', index.toString()); // For click handling
             li.setAttribute('role', 'menuitem'); // Accessibility
             li.setAttribute('tabindex', '0');     // Keyboard navigation
@@ -632,35 +625,27 @@ class CheckboxStyleWidget {
      * Sets up all event handling for menu interaction and dismissal
      * Different strategies for mobile vs desktop input methods
      */
-    private setupEventListeners(view: CheckboxMenuHost) {
+    private setupEventListeners() {
         if (!this.menuElement) return;
 
         this.abortController = new AbortController();
         const signal = this.abortController.signal;
 
-        // Menu gestures must not reach the source editor's checkbox handlers. / 菜单手势不传给正文编辑器。
-        this.menuElement.addEventListener('mousedown', event => {
-            event.preventDefault();
-            event.stopPropagation();
-        }, { signal });
-        this.menuElement.addEventListener('pointerdown', event => event.stopPropagation(), { signal });
-        this.menuElement.addEventListener('touchstart', event => event.stopPropagation(), { signal, passive: true });
-
         // Mobile-specific: hide menu on orientation change
         if (Platform.isMobile) {
             window.addEventListener('orientationchange', () => {
-                this.hide(view);
+                this.hide();
             }, { signal });
             
             // Fallback for devices that don't fire orientationchange
             window.addEventListener('resize', () => {
-                this.hide(view);
+                this.hide();
             }, { signal });
         }
 
         // Platform-specific interaction handling
         if (Platform.isMobile) {
-            this.setupTouchHandling(view, signal);
+            this.setupTouchHandling(signal);
         } else {
             // Desktop: Choose event based on trigger method
             const eventType = this.triggeredBy === 'long-press'
@@ -672,61 +657,37 @@ class CheckboxStyleWidget {
                 if (li) {
                     e.stopPropagation();
                     e.preventDefault();
-                    this.handleStyleSelection(view, li);
+                    this.handleStyleSelection(li);
                 }
-            }, { signal, capture: true });
-
-            // A later click also works after releasing a long press. / 长按松开后仍可单击选择。
-            if (eventType !== 'click') {
-                this.menuElement.addEventListener('click', (e: MouseEvent) => {
-                    const li = (e.target as HTMLElement).closest<HTMLElement>('li[data-style-symbol]');
-                    if (!li) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    this.handleStyleSelection(view, li);
-                }, { signal, capture: true });
-            }
+            }, { signal });
 
             // Desktop: handle scrolling over the menu
             const throttledHandler = throttle(() => {
                 if (this.menuElement) {
                     // Temporarily disable pointer events during scroll
-                    this.menuElement.style.pointerEvents = 'none';
-                    setTimeout(() => {
+                    this.menuElement.addClass('is-scroll-passthrough');
+                    window.setTimeout(() => {
                         if (this.menuElement) {
-                            this.menuElement.style.pointerEvents = 'auto';
+                            this.menuElement.removeClass('is-scroll-passthrough');
                         }
                     }, 10);
                 }
             }, 16);
 
-            const editorContainer = this.menuElement.closest('.cm-editor');
+            const editorContainer = this.access.container;
             if (editorContainer) {
                 editorContainer.addEventListener('wheel', throttledHandler, { signal });
             }
         }
 
-        this.menuElement.addEventListener('keydown', (event: KeyboardEvent) => {
-            if (event.key === 'Escape') {
-                event.preventDefault();
-                this.hide(view);
-            } else if (event.key === 'Enter' || event.key === ' ') {
-                const li = (event.target as HTMLElement).closest<HTMLElement>('li[data-style-symbol]');
-                if (li) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    this.handleStyleSelection(view, li);
-                }
-            }
-        }, { signal, capture: true });
-        this.setupTimeoutHandling(view, signal);
+        this.setupTimeoutHandling(signal);
     }
 
     /**
      * Handles touch interactions for mobile devices
      * Implements proper tap detection vs scrolling gestures
      */
-    private setupTouchHandling(view: CheckboxMenuHost, signal: AbortSignal) {
+    private setupTouchHandling(signal: AbortSignal) {
         if (!this.menuElement) return;
 
         let touchStart: { x: number; y: number; time: number } | null = null;
@@ -751,7 +712,7 @@ class CheckboxStyleWidget {
             if (deltaX < SCROLL_THRESHOLD && deltaY < SCROLL_THRESHOLD && duration < TAP_TIME_THRESHOLD) {
                 e.preventDefault();
                 e.stopPropagation();
-                this.handleStyleSelection(view, li);
+                this.handleStyleSelection(li);
             }
             touchStart = null;
         }, { signal, passive: false });
@@ -765,15 +726,15 @@ class CheckboxStyleWidget {
      * Handles menu auto-dismissal and outside-click behavior
      * Platform-specific timeout management for optimal UX
      */
-    private setupTimeoutHandling(view: CheckboxMenuHost, signal: AbortSignal) {
+    private setupTimeoutHandling(signal: AbortSignal) {
         if (!this.menuElement) return;
 
         const eventType = Platform.isMobile ? 'touchstart' : 'mousedown';
 
         // Hide menu when user interacts outside of it
-        this.targetElement.ownerDocument.addEventListener(eventType, (e: Event) => {
+        activeDocument.addEventListener(eventType, (e: Event) => {
             if (!this.menuElement?.contains(e.target as Node) && e.target !== this.targetElement) {
-                this.hide(view);
+                this.hide();
             }
         }, { signal, capture: true });
 
@@ -784,13 +745,13 @@ class CheckboxStyleWidget {
             this.menuElement.addEventListener('touchend', (e) => {
                 const li = (e.target as HTMLElement).closest('li');
                 if (!li) { // Only restart timer if user didn't select a style
-                    setTimeout(() => this.startDismissTimeout(view, 3000), 100);
+                    window.setTimeout(() => this.startDismissTimeout(3000), 100);
                 }
             }, { signal });
         } else {
             // Desktop: pause auto-hide while hovering
             this.menuElement.addEventListener('mouseenter', () => this.clearTimeout(), { signal });
-            this.menuElement.addEventListener('mouseleave', () => this.startDismissTimeout(view, 2000), { signal });
+            this.menuElement.addEventListener('mouseleave', () => this.startDismissTimeout(2000), { signal });
         }
     }
 
@@ -798,54 +759,35 @@ class CheckboxStyleWidget {
      * Processes a user's style selection and applies it to the checkbox
      * Provides haptic feedback and updates the document
      */
-    private handleStyleSelection(view: CheckboxMenuHost, li: HTMLElement) {
-        if (this.destroyed) return;
-        const symbol = li.getAttribute('data-style-symbol');
-        if (symbol === null) return;
+    private handleStyleSelection(li: HTMLElement) {
+        const index = parseInt(li.getAttribute('data-style-index') || '0', 10);
+        const symbol = this.plugin.getEnabledStyles()[index].symbol;
         
         // Provide tactile feedback on mobile
         if (this.plugin.settings.enableHapticFeedback) {
             triggerHapticFeedback();
         }
         
-        void this.applyCheckboxStyle(view, symbol);
+        this.applyCheckboxStyle(symbol);
     }
 
     /** Auto-dismiss timeout management */
     private clearTimeout() {
         if (this.menuTimeout) {
-            clearTimeout(this.menuTimeout);
+            window.clearTimeout(this.menuTimeout);
             this.menuTimeout = null;
         }
     }
 
-    private startDismissTimeout(view: CheckboxMenuHost, delay: number) {
-        if (this.destroyed) return;
+    private startDismissTimeout(delay: number) {
         this.clearTimeout();
-        this.menuTimeout = setTimeout(() => this.hide(view), delay);
+        this.menuTimeout = window.setTimeout(() => this.hide(), delay);
     }
 
     /**
      * Gets the current checkbox symbol from the line
      * Used to determine whether a click or text change should be used
      */
-    private getCurrentSymbol(view: CheckboxMenuHost): string | null {
-        return view.readSymbol();
-    }
-
-    /**
-     * Applies checkbox style by directly changing the markdown text
-     * 
-     * This method is used for custom checkbox symbols (like [!], [>], etc.)
-     * or when Tasks compatibility is disabled. It provides precise control
-     * over the exact symbol that gets inserted.
-     * 
-     * Uses CodeMirror's transaction system for proper undo/redo support.
-     */
-    private applyCheckboxStyleDirect(view: CheckboxMenuHost, symbol: string) {
-        return view.writeSymbol(symbol);
-    }
-
     /**
      * Main checkbox style application method
      * 
@@ -861,8 +803,8 @@ class CheckboxStyleWidget {
      * The compatibility module handles the complex logic of determining when
      * clicks will produce the correct result based on Obsidian's native behavior.
      */
-    private async applyCheckboxStyle(view: CheckboxMenuHost, symbol: string) {
-        const currentSymbol = this.getCurrentSymbol(view);
+    private applyCheckboxStyle(symbol: string) {
+        const currentSymbol = this.access.read();
         
         if (!currentSymbol) {
             console.error('Checkbox Style Menu: Could not determine current symbol');
@@ -872,8 +814,7 @@ class CheckboxStyleWidget {
         // No-op case: user selected the current state
         // Just dismiss the menu without making any changes
         if (currentSymbol === symbol) {
-            console.log('Checkbox Style Menu: No change needed (already at target state)');
-            this.hide(view);
+            this.hide();
             return;
         }
 
@@ -907,28 +848,18 @@ class CheckboxStyleWidget {
             tasksActuallyAvailable
         );
 
-        // Optional: Log the decision for debugging purposes
-        logCompatibilityDecision(currentSymbol, symbol, useClick, false);
-
         if (useClick) {
             // Delegate to compatibility module for click-based application
-            const overlayManager = view.overlayManager;
-            applyStyleViaClick(this.targetElement, overlayManager);
+            void this.access.click();
             
             // Hide menu after short delay to allow click to process
-            setTimeout(() => {
-                this.hide(view);
+            window.setTimeout(() => {
+                this.hide();
             }, 20);
         } else {
             // Use direct text change for precise control
-            try {
-                await this.applyCheckboxStyleDirect(view, symbol);
-            } catch (error) {
-                console.error("Checkbox Style Menu: Could not update checkbox", error);
-                new Notice("Could not update checkbox. Reopen the menu and try again.");
-            } finally {
-                this.hide(view);
-            }
+            void this.access.write(symbol);
+            this.hide();
         }
     }
 
@@ -937,11 +868,6 @@ class CheckboxStyleWidget {
      * Ensures no memory leaks or orphaned event listeners
      */
     private cleanup() {
-        this.destroyed = true;
-        if (this.renderChild) {
-            this.plugin.removeChild(this.renderChild);
-            this.renderChild = null;
-        }
         this.clearTimeout();
         this.abortController?.abort();
         this.abortController = null;
@@ -953,6 +879,11 @@ class CheckboxStyleWidget {
             this.popperInstance.destroy();
             this.popperInstance = null;
         }
+
+        if (this.renderChild) {
+            this.plugin.removeChild(this.renderChild);
+            this.renderChild = null;
+        }
         
         if (this.menuElement) {
             this.menuElement.remove();
@@ -961,6 +892,7 @@ class CheckboxStyleWidget {
     }
 
     destroy() {
+        this.destroyed = true;
         this.cleanup();
     }
 }
@@ -984,13 +916,6 @@ const checkboxWidgetState = StateField.define<{
         let widget = state.widget;
         const overlayManager = state.overlayManager;
 
-        // Invalidate stale positions and overlays on edits. / 编辑后清除过期位置与覆盖层。
-        if (tr.docChanged) {
-            widget?.destroy();
-            widget = null;
-            overlayManager.remove();
-        }
-
         // Process any widget-related effects in this transaction
         for (const effect of tr.effects) {
             if (effect.is(showWidgetEffect)) {
@@ -1000,13 +925,18 @@ const checkboxWidgetState = StateField.define<{
                 if (!plugin) return state;
                 
                 widget?.destroy();
-                widget = new CheckboxStyleWidget(plugin, target, triggeredBy);
-                void widget.show({
-                    readSymbol: () => taskMarker(view.state.doc.lineAt(pos).text)?.symbol ?? null,
-                    writeSymbol: symbol => { writeCheckboxSymbolAtPos(view, pos, symbol); },
-                    overlayManager,
-                    dismiss: () => { view.dispatch({ effects: hideWidgetEffect.of(undefined) }); }
-                });
+                const access: CheckboxAccess = {
+                    container: view.dom,
+                    read: () => {
+                        const line = view.state.doc.lineAt(pos);
+                        return taskMarker(line.text)?.symbol ?? null;
+                    },
+                    write: symbol => { writeCheckboxSymbolAtPos(view, pos, symbol); },
+                    click: () => { applyStyleViaClick(target, overlayManager); },
+                    hide: () => view.dispatch({ effects: hideWidgetEffect.of(undefined) })
+                };
+                widget = new CheckboxStyleWidget(plugin, target, triggeredBy, access);
+                void widget.show();
                 
             } else if (effect.is(hideWidgetEffect)) {
                 // Hide current widget and clean up overlay
@@ -1051,18 +981,13 @@ class InteractionHandler {
         const { signal } = this.abortController;
 
         if (Platform.isMobile) {
-            this.view.dom.addEventListener('touchstart', this.handleTouchStart.bind(this), { signal, capture: true, passive: false });
-            this.view.dom.addEventListener('touchend', this.handleTouchEnd.bind(this), { signal, passive: false });
-            this.view.dom.addEventListener('touchcancel', () => {
-                this.clearTimer();
-                this.state.lastTarget = null;
-                this.state.cycleTarget = null;
-            }, { signal });
-            this.view.dom.addEventListener('touchmove', this.handleTouchMove.bind(this), { signal, passive: false });
+            this.view.dom.addEventListener('touchstart', (event) => this.handleTouchStart(event), { signal, passive: false });
+            this.view.dom.addEventListener('touchend', () => this.handleTouchEnd(), { signal, passive: false });
+            this.view.dom.addEventListener('touchmove', (event) => this.handleTouchMove(event), { signal, passive: false });
         } else {
-            this.view.dom.addEventListener('mousedown', this.handleMouseDown.bind(this), { signal, capture: true });
-            this.view.dom.addEventListener('mouseup', this.handleMouseUp.bind(this), { signal });
-            this.view.dom.addEventListener('contextmenu', this.handleContextMenu.bind(this), { signal, capture: true });
+            this.view.dom.addEventListener('mousedown', (event) => this.handleMouseDown(event), { signal });
+            this.view.dom.addEventListener('mouseup', () => this.handleMouseUp(), { signal });
+            this.view.dom.addEventListener('contextmenu', (event) => this.handleContextMenu(event), { signal });
         }
 
         // Click-to-cycle: Obsidian wires its native checkbox toggle to 'mousedown'/'touchstart'
@@ -1071,11 +996,11 @@ class InteractionHandler {
         // also suppress the trailing 'click' so the browser doesn't flash the native state
         // first. Registered in the capture phase so we run before Obsidian's own handler.
         if (Platform.isMobile) {
-            this.view.dom.addEventListener('touchstart', this.handleCyclePress.bind(this), { signal, capture: true, passive: false });
+            this.view.dom.addEventListener('touchstart', (event) => this.handleCyclePress(event), { signal, capture: true, passive: false });
         } else {
-            this.view.dom.addEventListener('mousedown', this.handleCyclePress.bind(this), { signal, capture: true });
+            this.view.dom.addEventListener('mousedown', (event) => this.handleCyclePress(event), { signal, capture: true });
         }
-        this.view.dom.addEventListener('click', this.handleCycleClickSuppress.bind(this), { signal, capture: true });
+        this.view.dom.addEventListener('click', (event) => this.handleCycleClickSuppress(event), { signal, capture: true });
     }
 
     /**
@@ -1098,7 +1023,6 @@ class InteractionHandler {
 
     /** Suppresses the trailing click's default action, mirroring the preemption above */
     private handleCycleClickSuppress(event: MouseEvent) {
-        if (!event.isTrusted) return;
         if (!this.plugin.settings.cycleEnabled) return;
 
         const target = event.target as HTMLElement;
@@ -1113,15 +1037,14 @@ class InteractionHandler {
     private applyCycleStep(target: HTMLElement) {
         const cycle = this.plugin.settings.cycleStates;
 
-        if (!target.isConnected || !this.view.dom.contains(target)) return;
-        const pos = this.view.posAtDOM(target.closest(".cm-line") ?? target);
+        const pos = this.view.posAtDOM(target);
         if (pos === null || pos < 0 || pos > this.view.state.doc.length) return;
 
         const line = this.view.state.doc.lineAt(pos);
-        const match = taskMarker(line.text);
-        if (!match) return;
+        const marker = taskMarker(line.text);
+        if (!marker) return;
 
-        const nextSymbol = getNextCycleSymbol(match.symbol, cycle);
+        const nextSymbol = getNextCycleSymbol(marker.symbol, cycle);
         writeCheckboxSymbolAtPos(this.view, pos, nextSymbol);
     }
 
@@ -1135,7 +1058,7 @@ class InteractionHandler {
     /** Cancels any active long-press timer */
     private clearTimer() {
         if (this.state.timer) {
-            clearTimeout(this.state.timer);
+            window.clearTimeout(this.state.timer);
             this.state.timer = null;
         }
     }
@@ -1144,20 +1067,9 @@ class InteractionHandler {
      * Handles successful long-press detection
      * Delegates to the centralized menu trigger method
      */
-    update(update: ViewUpdate): void {
-        if (this.state.pressPos !== undefined && update.docChanged) {
-            this.state.pressPos = update.changes.mapPos(this.state.pressPos);
-        }
-    }
-
     private handleLongPress(target: HTMLElement) {
-        // Native toggles can replace the pressed widget before the timer fires. / 原生切换可先重建节点。
-        const pos = this.state.pressPos;
-        if (pos === undefined || pos < 0 || pos > this.view.state.doc.length) return;
-        const dom = this.view.domAtPos(pos).node;
-        const lineEl = (dom.nodeType === 1 ? dom as HTMLElement : dom.parentElement)?.closest('.cm-line');
-        const currentTarget = lineEl?.querySelector<HTMLElement>('.task-list-item-checkbox');
-        if (!currentTarget) return;
+        const pos = this.view.posAtDOM(target);
+        if (pos === null || pos < 0 || pos > this.view.state.doc.length) return;
 
         // If the click-cycle also armed for this same press, mark it as a long-press
         // so the release handler doesn't also apply a cycle step on top of the menu.
@@ -1166,7 +1078,7 @@ class InteractionHandler {
         }
 
         // Trigger with long-press method
-        this.plugin.showCheckboxMenu(this.view, currentTarget, pos, 'long-press');
+        this.plugin.showCheckboxMenu(this.view, target, pos, 'long-press');
     }
 
     /**
@@ -1207,7 +1119,6 @@ class InteractionHandler {
     }
 
     private handleMouseDown(event: MouseEvent) {
-        if (event.button !== 0) return;
         const target = event.target as HTMLElement;
         
         // Check if long-press is enabled in settings
@@ -1219,10 +1130,9 @@ class InteractionHandler {
         if (isValidCheckboxTarget(target)) {
             this.state.lastTarget = target;
             this.clearTimer();
-            this.state.pressPos = this.view.posAtDOM(target);
             
             // Start long-press timer
-            this.state.timer = setTimeout(() => {
+            this.state.timer = window.setTimeout(() => {
                 if (this.state.lastTarget === target) { // Ensure mouse is still on same element
                     this.handleLongPress(target);
                     event.preventDefault(); // Prevent normal click behavior
@@ -1270,10 +1180,9 @@ class InteractionHandler {
                 time: Date.now() 
             };
             this.clearTimer();
-            this.state.pressPos = this.view.posAtDOM(target);
             
             // Start long-press timer (longer duration for mobile)
-            this.state.timer = setTimeout(() => {
+            this.state.timer = window.setTimeout(() => {
                 if (this.state.lastTarget === target) {
                     this.handleLongPress(target);
                     event.preventDefault();
@@ -1324,6 +1233,207 @@ class InteractionHandler {
     }
 }
 
+class ReadingCheckboxHandler extends MarkdownRenderChild {
+    private abort = new AbortController();
+    private timer: number | null = null;
+    private start: { x: number; y: number } | null = null;
+    private suppressClick = false;
+    private nativeClick = false;
+    private selectionGuard: AbortController | null = null;
+    private widget: CheckboxStyleWidget | null = null;
+
+    constructor(container: HTMLElement, private plugin: CheckboxStyleMenuPlugin,
+        private file: TFile, private line: number, private original: string,
+        private checkbox: HTMLInputElement) { super(container); }
+
+    onload() {
+        const root = this.containerEl;
+        const signal = this.abort.signal;
+        const inReadingView = () => Boolean(this.checkbox.closest('.markdown-preview-view')) &&
+            !this.checkbox.closest('.checkbox-style-menu-widget, .block-language-tasks');
+        const menuEnabled = () => this.plugin.settings.triggerMethod !== 'right-click';
+        const show = (trigger: 'long-press' | 'right-click') => {
+            const current = taskMarker(this.original)?.symbol;
+            if (!current || !inReadingView()) return;
+            if (trigger === 'long-press') this.suppressClick = true;
+            if (this.plugin.settings.enableHapticFeedback) triggerHapticFeedback(75);
+            this.widget?.destroy();
+            const access: CheckboxAccess = {
+                container: this.checkbox.closest('.markdown-preview-view') as HTMLElement ?? root,
+                read: () => taskMarker(this.original)?.symbol ?? null,
+                write: symbol => this.change(symbol),
+                click: () => this.clickNativeCheckbox(),
+                hide: () => { this.widget?.destroy(); this.widget = null; }
+            };
+            this.widget = new CheckboxStyleWidget(this.plugin, this.checkbox, trigger, access);
+            void this.widget.show();
+        };
+        const begin = (target: EventTarget | null, x: number, y: number, isTouch = false) => {
+            if (target !== this.checkbox || !inReadingView() || !menuEnabled()) return;
+            this.release();
+            this.suppressClick = false;
+            this.start = { x, y };
+            if (isTouch && Platform.isIosApp) this.guardSelection();
+            this.timer = window.setTimeout(() => show('long-press'),
+                isTouch ? this.plugin.settings.touchLongPressDuration : this.plugin.settings.longPressDuration);
+        };
+        root.addEventListener('mousedown', e => { if (e.button === 0) begin(e.target, e.clientX, e.clientY); }, { signal, capture: true });
+        root.addEventListener('touchstart', e => {
+            if (e.touches.length === 1) begin(e.target, e.touches[0].clientX, e.touches[0].clientY, true);
+            else this.release();
+        }, { signal, capture: true, passive: true });
+        root.addEventListener('touchmove', e => {
+            if (this.start && e.touches.length === 1 &&
+                (Math.abs(e.touches[0].clientX - this.start.x) > SCROLL_THRESHOLD ||
+                 Math.abs(e.touches[0].clientY - this.start.y) > SCROLL_THRESHOLD)) this.release();
+        }, { signal, capture: true, passive: true });
+        root.addEventListener('mouseup', () => this.release(), { signal, capture: true });
+        root.addEventListener('touchend', e => {
+            if (this.start && this.suppressClick) {
+                e.preventDefault();
+                this.suppressClick = false;
+            }
+            this.release();
+        }, { signal, capture: true, passive: false });
+        root.addEventListener('touchcancel', () => this.release(), { signal, capture: true });
+        root.addEventListener('contextmenu', e => {
+            if (e.target !== this.checkbox || !inReadingView() || this.plugin.settings.triggerMethod === 'long-press') return;
+            e.preventDefault(); e.stopImmediatePropagation(); this.release(); show('right-click');
+        }, { signal, capture: true });
+        root.addEventListener('click', e => {
+            if (e.target !== this.checkbox || !inReadingView() || this.nativeClick) return;
+            if (this.suppressClick) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                this.suppressClick = false;
+                return;
+            }
+            if (!this.plugin.settings.cycleEnabled || this.plugin.settings.cycleStates.length < 2) return;
+            e.preventDefault(); e.stopImmediatePropagation();
+            const current = taskMarker(this.original)?.symbol;
+            if (current) void this.change(getNextCycleSymbol(current, this.plugin.settings.cycleStates));
+        }, { signal, capture: true });
+    }
+
+    // Adapted from Alexander Kramarev's selection guard in PR #5.
+    private guardSelection() {
+        const line = this.containerEl;
+        line.addClass('checkbox-style-menu-native-gesture-guard');
+        this.checkbox.addClass('checkbox-style-menu-native-gesture-guard');
+        this.selectionGuard = new AbortController();
+        const { signal } = this.selectionGuard;
+        const belongsToTask = (node: Node | null) => {
+            const element = node?.instanceOf(Element) ? node : node?.parentElement;
+            return element?.closest('li.task-list-item') === line;
+        };
+        const preventNativeGesture = (event: Event) => {
+            const target = event.target as Node | null;
+            if (!target?.instanceOf?.(Node) || !belongsToTask(target)) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        };
+        const doc = line.ownerDocument;
+        doc.addEventListener('scroll', () => this.release(), { signal, capture: true });
+        doc.addEventListener('selectstart', preventNativeGesture, { signal, capture: true });
+        doc.addEventListener('contextmenu', preventNativeGesture, { signal, capture: true });
+        doc.addEventListener('selectionchange', () => {
+            const selection = doc.getSelection();
+            if (selection && !selection.isCollapsed && belongsToTask(selection.anchorNode)) {
+                selection.removeAllRanges();
+            }
+        }, { signal });
+    }
+
+    private staleTaskNotice() {
+        new Notice('This task changed. Reopen the note and try again.', 2500);
+    }
+
+    private findOpenSourceView(): MarkdownView | undefined {
+        return this.plugin.app.workspace.getLeavesOfType('markdown')
+            .map(leaf => leaf.view)
+            .find((view): view is MarkdownView =>
+                view instanceof MarkdownView && view.file === this.file && view.getMode() === 'source'
+            );
+    }
+
+    private async clickNativeCheckbox() {
+        const previous = this.original;
+        const sourceView = this.findOpenSourceView();
+        if (sourceView) {
+            if (sourceView.editor.getLine(this.line) !== previous.replace(/\r$/, '')) {
+                this.staleTaskNotice();
+                return;
+            }
+        } else {
+            const data = await this.plugin.app.vault.read(this.file).catch(() => null);
+            if (this.abort.signal.aborted || !this.checkbox.isConnected) return;
+            if (data?.split('\n')[this.line] !== previous) {
+                this.staleTaskNotice();
+                return;
+            }
+        }
+
+        this.nativeClick = true;
+        try {
+            this.checkbox.click();
+        } finally {
+            this.nativeClick = false;
+        }
+    }
+
+    private async change(symbol: string) {
+        const previous = this.original;
+        const updated = replaceTaskSymbol(previous, 0, previous, symbol);
+        if (updated === previous) return;
+
+        // Prefer an open source/Live Preview editor so unsaved edits are never overwritten.
+        const sourceView = this.findOpenSourceView();
+        if (sourceView) {
+            const currentLine = sourceView.editor.getLine(this.line);
+            if (currentLine !== previous.replace(/\r$/, '')) {
+                this.staleTaskNotice();
+                return;
+            }
+            const marker = taskMarker(currentLine);
+            if (!marker) return;
+            sourceView.editor.replaceRange(
+                symbol,
+                { line: this.line, ch: marker.offset },
+                { line: this.line, ch: marker.offset + 1 }
+            );
+            this.original = updated;
+            return;
+        }
+
+        let stale = false;
+        const result = await this.plugin.app.vault.process(this.file, data => {
+            stale = data.split('\n')[this.line] !== previous;
+            return stale ? data : replaceTaskSymbol(data, this.line, previous, symbol);
+        }).catch(() => null);
+        if (stale) this.staleTaskNotice();
+        else if (result === null) new Notice('Could not update this task.', 2500);
+        else this.original = updated;
+    }
+
+    private release() {
+        if (this.timer !== null) window.clearTimeout(this.timer);
+        this.timer = null;
+        this.start = null;
+        if (!this.selectionGuard) return;
+        this.selectionGuard.abort();
+        this.selectionGuard = null;
+        this.containerEl.removeClass('checkbox-style-menu-native-gesture-guard');
+        this.checkbox.removeClass('checkbox-style-menu-native-gesture-guard');
+    }
+
+    onunload() {
+        this.release();
+        this.abort.abort();
+        this.widget?.destroy();
+        this.plugin.releaseReadingCheckbox(this.checkbox, this);
+    }
+}
+
 /**
  * CODEMIRROR VIEW PLUGIN
  * Integrates the interaction handler into CodeMirror's plugin system
@@ -1340,15 +1450,8 @@ const checkboxViewPlugin = ViewPlugin.fromClass(class {
         }
     }
 
-    update(update: ViewUpdate): void {
-        this.interactionHandler?.update(update);
-    }
-
     destroy() {
         this.interactionHandler?.destroy();
-        const state = this.view.state.field(checkboxWidgetState, false);
-        state?.widget?.destroy();
-        state?.overlayManager.remove();
     }
 });
 
@@ -1360,6 +1463,11 @@ const checkboxViewPlugin = ViewPlugin.fromClass(class {
 export default class CheckboxStyleMenuPlugin extends Plugin {
     settings!: CheckboxStyleSettings;
     public checkboxStyles = CHECKBOX_STYLES.map(style => ({ ...style, enabled: false }));
+    private readingHandlers = new WeakMap<HTMLElement, ReadingCheckboxHandler>();
+
+    releaseReadingCheckbox(checkbox: HTMLElement, handler: ReadingCheckboxHandler) {
+        if (this.readingHandlers.get(checkbox) === handler) this.readingHandlers.delete(checkbox);
+    }
     
     /** 
      * Performance optimization: cache enabled styles to avoid filtering repeatedly
@@ -1372,20 +1480,43 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
         this.validateCompatibilitySettings(); // Check compatibility settings on load
         this.registerCompatibilityWatcher(); // Watch for plugin enable/disables
         this.updateCheckboxStyles();      // Apply loaded settings to style definitions
-        registerReadingCheckboxes(this, (target, host, trigger) => {
-            const widget = new CheckboxStyleWidget(this, target, trigger);
-            void widget.show(host);
-            return () => widget.destroy();
-        });
         this.registerEditorExtensions();  // Hook into CodeMirror
+        this.registerMarkdownPostProcessor((el, ctx) => this.processReadingCheckboxes(el, ctx), 100);
         this.addSettingTab(new CheckboxStyleSettingTab(this.app, this)); // Add settings UI
         this.registerCommands();          // Register hotkey commands
-        
-        console.log('Loaded Checkbox Style Menu');
     }
 
-    onunload() {
-        console.log('Unloaded Checkbox Style Menu');
+    private async processReadingCheckboxes(el: HTMLElement, ctx: MarkdownPostProcessorContext) {
+        // Sections may be rendered in a staging container. Check the view when
+        // handling an interaction, after Obsidian has attached the checkbox.
+        const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
+        if (!(file instanceof TFile) || file.extension !== 'md') return;
+        const tasks = [...el.querySelectorAll<HTMLElement>('li.task-list-item')];
+        if (!tasks.length) return;
+        let lines: string[];
+        try { lines = (await this.app.vault.cachedRead(file)).split('\n'); }
+        catch { return; } // The note may have been removed while the preview rendered.
+        const snapshots = new Map<string, string[]>();
+        for (const li of tasks) {
+            if (li.closest('.checkbox-style-menu-widget, .block-language-tasks')) continue;
+            const checkbox = li.querySelector<HTMLInputElement>(':scope > input.task-list-item-checkbox, :scope > p > input.task-list-item-checkbox');
+            if (!checkbox) continue;
+            this.readingHandlers.get(checkbox)?.unload();
+            const section = ctx.getSectionInfo(li) ?? ctx.getSectionInfo(el);
+            if (!section) continue;
+            const itemLine = li.getAttribute('data-line');
+            const offset = itemLine !== null && /^\d+$/.test(itemLine) ? itemLine : checkbox.getAttribute('data-line');
+            let snapshot = snapshots.get(section.text);
+            if (!snapshot) {
+                snapshot = section.text.split('\n');
+                snapshots.set(section.text, snapshot);
+            }
+            const line = resolveTaskLine(lines, section, offset, snapshot);
+            if (line === null) continue;
+            const handler = new ReadingCheckboxHandler(li, this, file, line, lines[line], checkbox);
+            this.readingHandlers.set(checkbox, handler);
+            ctx.addChild(handler);
+        }
     }
 
     /**
@@ -1410,7 +1541,7 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
 
         // Save if changes were made
         if (wasChanged) {
-            this.saveSettings();
+            void this.saveSettings();
             // Don't show a notice on startup - only in settings UI
             // This avoids annoying users every time they start Obsidian
         }
@@ -1440,8 +1571,8 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
      */
     private registerCommands() {
         this.addCommand({
-            id: 'open-checkbox-style-menu',
-            name: 'Open checkbox style menu',
+            id: 'open-menu-at-cursor',
+            name: 'Open menu at cursor',
             editorCallback: (editor, view) => {
                 this.openMenuAtCursor(editor, view);
             }
@@ -1495,8 +1626,8 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
         const cursor = editor.getCursor();
         const lineText = editor.getLine(cursor.line);
 
-        const match = taskMarker(lineText);
-        if (!match) {
+        const marker = taskMarker(lineText);
+        if (!marker) {
             this.createCheckboxAtCursor(editor);
             return;
         }
@@ -1505,8 +1636,8 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
             ? this.settings.cycleStates
             : DEFAULT_SETTINGS.cycleStates;
 
-        const nextSymbol = getNextCycleSymbol(match.symbol, cycle);
-        const ch = match.offset;
+        const nextSymbol = getNextCycleSymbol(marker.symbol, cycle);
+        const ch = marker.offset;
 
         editor.replaceRange(
             nextSymbol,
@@ -1672,7 +1803,9 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
      * Provides fallback values for missing or invalid data
      */
     async loadSettings() {
-        const data = await this.loadData();
+        // Whatever is on disk is untrusted: type it as unknown so every field has to
+        // go through a validator below before it can become a real setting
+        const data = (await this.loadData()) as Partial<Record<keyof CheckboxStyleSettings, unknown>> | null;
         this.settings = {
             ...DEFAULT_SETTINGS,
             ...data,
@@ -1681,10 +1814,10 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
             triggerMethod: this.validateTriggerMethod(data?.triggerMethod),
             longPressDuration: this.validateDuration(data?.longPressDuration, 100, 1000, 350),
             touchLongPressDuration: this.validateDuration(data?.touchLongPressDuration, 200, 1500, 500),
-            enableHapticFeedback: data?.enableHapticFeedback ?? true,
-            enableTasksCompatibility: data?.enableTasksCompatibility ?? false,
-            hasShownTasksNotice: data?.hasShownTasksNotice ?? false,
-            cycleEnabled: data?.cycleEnabled ?? false,
+            enableHapticFeedback: this.validateBoolean(data?.enableHapticFeedback, true),
+            enableTasksCompatibility: this.validateBoolean(data?.enableTasksCompatibility, false),
+            hasShownTasksNotice: this.validateBoolean(data?.hasShownTasksNotice, false),
+            cycleEnabled: this.validateBoolean(data?.cycleEnabled, false),
             cycleStates: this.sanitizeCycleStates(data?.cycleStates)
         };
     }
@@ -1718,6 +1851,11 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
             return value;
         }
         return DEFAULT_SETTINGS.triggerMethod;
+    }
+
+    /** Returns the value if it's a real boolean, otherwise the fallback */
+    private validateBoolean(value: unknown, fallback: boolean): boolean {
+        return typeof value === 'boolean' ? value : fallback;
     }
 
     /**
@@ -1763,159 +1901,209 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
  * Integrates with Obsidian's settings system and provides live preview
  */
 class CheckboxStyleSettingTab extends PluginSettingTab {
-    private isAdvancedExpanded: boolean = false;  // Track Advanced section state
     private openPickerIndex: number | null = null; // Which cycle slot's picker is currently open, if any
-    private cycleContainerEl: HTMLElement | null = null; // For surgical chip updates during picker scroll
+    private cycleContainerEl: HTMLElement | null = null; // The cycle editor's container (for rebuilds and chip updates)
+    private styleToggles = new Map<string, ToggleComponent>(); // Live style toggles, so Reset can update them in place
 
     constructor(app: App, private plugin: CheckboxStyleMenuPlugin) {
         super(app, plugin);
     }
 
     /**
-     * Finds the actual scrollable settings container by CSS (`overflow-y: auto` or
-     * `scroll`), walking up from containerEl. On desktop this is Obsidian's own
-     * `.vertical-tab-content` wrapper; on mobile it's the settings modal's content
-     * area. containerEl itself is emptied/rebuilt on every display() call, so it's
-     * never the thing actually holding scroll position - an ancestor is.
-     */
-    private getScrollParent(): HTMLElement {
-        let el: HTMLElement | null = this.containerEl;
-        while (el) {
-            const overflowY = getComputedStyle(el).overflowY;
-            if (overflowY === 'auto' || overflowY === 'scroll') return el;
-            el = el.parentElement;
-        }
-        return this.containerEl;
-    }
-
-    /**
-     * Main entry point: builds the entire settings UI.
+     * Declarative settings layout (Obsidian 1.13+).
      *
-     * Every add/remove/open-picker action re-renders by calling this wholesale -
-     * containerEl.empty() destroys and rebuilds all the DOM, which resets the
-     * settings panel's scroll position to the top even though nothing about the
-     * change should move the viewport. Captures and restores the real scroll
-     * parent's scrollTop around the rebuild so the user stays where they were.
-     * (The picker's own symbol-selection deliberately skips display() entirely for
-     * the same reason - see applyCyclePickerSelection's comment.)
-     *
-     * Restored twice, deliberately: containerEl.empty() clamps the scroll parent's
-     * scrollTop to 0 the instant it shrinks the container, synchronously - before
-     * anything queued in requestAnimationFrame runs. rAF is supposed to guarantee
-     * no paint happens in between, but a visible one-frame flash to the top was
-     * observed anyway (a known Electron/Chromium exception to that guarantee, not
-     * specific to this code). Setting scrollTop back immediately, in the same tick
-     * as the rebuild, closes that gap entirely in the common case; the rAF restore
-     * stays as a safety net for any layout that settles later (e.g. async content).
+     * Obsidian calls this once when the tab is registered (for settings search)
+     * and again on each render, so it must stay free of side effects: anything
+     * that changes state or shows a Notice lives in a `render` callback instead,
+     * which only runs when that row is actually drawn.
      */
-    display(): void {
-        const scrollParent = this.getScrollParent();
-        const scrollTop = scrollParent.scrollTop;
+    getSettingDefinitions(): SettingDefinitionItem[] {
+        const longPressEnabled = () => this.plugin.settings.triggerMethod !== 'right-click';
 
-        this.containerEl.empty();
-        this.addTriggerMethodSetting(); // Menu trigger method selection
-        this.addDurationSettings();      // Long-press timing controls
-        this.addMobileSettings();        // Mobile-specific options
-        this.addCustomCycleSetting();    // Click-to-cycle override
-        this.addStyleToggles();          // Individual style enable/disable
-        this.addAdvancedSection();       // Advanced settings (collapsible)
-
-        // Immediate restore, same tick as the rebuild - closes the gap before any
-        // paint can happen at all in the common case
-        scrollParent.scrollTop = scrollTop;
-
-        // Follow-up restore once the browser has actually finished laying out the
-        // new content, in case anything shifted after the immediate restore above
-        requestAnimationFrame(() => {
-            scrollParent.scrollTop = scrollTop;
-        });
+        return [
+            {
+                name: 'Menu trigger method',
+                desc: 'Choose how to open the checkbox style menu.',
+                control: {
+                    type: 'dropdown',
+                    key: 'triggerMethod',
+                    options: {
+                        'both': 'Both (Long-press + Right-click)',
+                        'long-press': 'Long-press only',
+                        'right-click': 'Right-click only'
+                    }
+                }
+            },
+            // Duration settings only matter when long-press is a way to open the menu
+            {
+                name: 'Long-press duration (Desktop)',
+                desc: 'Hold a checkbox this long to open its style menu.',
+                visible: longPressEnabled,
+                control: {
+                    type: 'slider',
+                    key: 'longPressDuration',
+                    min: 100,
+                    max: 1000,
+                    step: 50,
+                    displayFormat: (value) => `${value} ms`
+                }
+            },
+            {
+                name: 'Long-press duration (Mobile)',
+                desc: 'Hold a checkbox this long to open its style menu.',
+                visible: longPressEnabled,
+                control: {
+                    type: 'slider',
+                    key: 'touchLongPressDuration',
+                    min: 200,
+                    max: 1500,
+                    step: 50,
+                    displayFormat: (value) => `${value} ms`
+                }
+            },
+            {
+                name: 'Enable haptic feedback',
+                desc: 'Provide haptic feedback when long pressing checkboxes on mobile.',
+                control: { type: 'toggle', key: 'enableHapticFeedback' }
+            },
+            // Click-to-cycle override. Off by default so plain clicks keep Obsidian's
+            // native [ ] <-> [x] toggle. Editor (Live Preview / Source) only.
+            {
+                name: 'Custom checkbox cycle',
+                desc: 'Override what clicking a checkbox cycles through, instead of the default unchecked \u2194 checked toggle.',
+                control: { type: 'toggle', key: 'cycleEnabled' }
+            },
+            {
+                name: 'Cycle',
+                desc: 'Tap a state to change it. Tap + to add another. A state can only appear once in the cycle.',
+                visible: () => this.plugin.settings.cycleEnabled,
+                render: (setting) => this.renderCycleEditor(setting)
+            },
+            { type: 'group', heading: 'Choose which styles to show in the menu' },
+            {
+                type: 'group',
+                heading: 'Basic',
+                items: CHECKBOX_STYLES.slice(0, 6).map(style => this.styleToggleDefinition(style))
+            },
+            {
+                type: 'group',
+                heading: 'Extras',
+                items: CHECKBOX_STYLES.slice(6).map(style => this.styleToggleDefinition(style))
+            },
+            {
+                name: 'Reset all checkbox style selections to default',
+                render: (setting) => {
+                    setting.addButton(button => button
+                        .setButtonText('Reset')
+                        .onClick(async () => {
+                            this.plugin.settings.styles = { ...DEFAULT_SETTINGS.styles };
+                            await this.plugin.saveSettings();
+                            // Update the visible toggles in place - no full re-render needed
+                            this.styleToggles.forEach((toggle, symbol) => {
+                                toggle.setValue(this.plugin.settings.styles[symbol] ?? false);
+                            });
+                            new Notice('Checkbox styles reset to default');
+                        }));
+                }
+            },
+            {
+                type: 'page',
+                name: 'Advanced',
+                desc: 'Plugin compatibility options.',
+                items: [
+                    {
+                        type: 'group',
+                        heading: 'Plugin compatibility',
+                        items: [
+                            {
+                                name: 'Tasks plugin status',
+                                render: (setting) => this.renderTasksStatus(setting)
+                            },
+                            {
+                                name: 'Enable Tasks plugin integration',
+                                desc: 'Allows Tasks to add done dates when a checkbox is marked complete via the Checkbox Style Menu.',
+                                // Only offered when the Tasks plugin is actually installed
+                                visible: () => getTasksCompatibilityUIInfo(this.app).showToggle,
+                                control: { type: 'toggle', key: 'enableTasksCompatibility' }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ];
     }
 
     /**
-     * Creates the trigger method selection dropdown
-     * Allows users to choose between long-press, right-click, or both
+     * Persists a control change. Goes through saveSettings() (not a bare
+     * saveData) so range clamping and the live style cache refresh still happen.
      */
-    private addTriggerMethodSetting(): void {
-        new Setting(this.containerEl)
-            .setName('Menu trigger method')
-            .setDesc('Choose how to open the checkbox style menu.')
-            .addDropdown(dropdown => dropdown
-                .addOption('both', 'Both (Long-press + Right-click)')
-                .addOption('long-press', 'Long-press only')
-                .addOption('right-click', 'Right-click only')
-                .setValue(this.plugin.settings.triggerMethod)
-                .onChange(async (value: 'long-press' | 'right-click' | 'both') => {
-                    this.plugin.settings.triggerMethod = value;
-                    await this.plugin.saveSettings();
-                    
-                    // Show/hide duration settings based on selection
-                    this.display();
-                }));
-    }
+    async setControlValue(key: string, value: unknown): Promise<void> {
+        (this.plugin.settings as unknown as Record<string, unknown>)[key] = value;
+        await this.plugin.saveSettings();
 
-    /**
-     * Creates duration slider controls for both desktop and mobile
-     * Provides both slider and text input for precise control
-     * Only shows these settings if long-press is enabled
-     */
-    private addDurationSettings(): void {
-        // Only show duration settings if long-press is enabled
-        if (this.plugin.settings.triggerMethod === 'right-click') {
-            return; // Skip duration settings for right-click-only mode
+        // Some rows show/hide based on these values - re-evaluate in place
+        if (key === 'triggerMethod' || key === 'cycleEnabled') {
+            this.refreshDomState();
         }
+        if (key === 'enableTasksCompatibility') {
+            new Notice(value ? 'Tasks integration enabled!' : 'Tasks integration disabled.');
+        }
+    }
 
-        this.createDurationSetting(
-            'Long-press duration (Desktop)',
-            'Hold a checkbox this long to open its style menu.',
-            'longPressDuration',
-            100, 1000
+    /**
+     * Renders the Tasks plugin status row. Also reconciles the saved setting with
+     * whether Tasks is actually installed, which is why it lives in a render
+     * callback: it can show a Notice and save, and must only do that when the
+     * Advanced page is opened - never at plugin startup.
+     */
+    private renderTasksStatus(setting: Setting): void {
+        const { wasChanged } = validateAndFixCompatibilitySettings(
+            this.plugin.settings,
+            this.app
         );
 
-        this.createDurationSetting(
-            'Long-press duration (Mobile)',
-            'Hold a checkbox this long to open its style menu.',
-            'touchLongPressDuration',
-            200, 1500
-        );
+        if (wasChanged) {
+            void this.plugin.saveSettings();
+            new Notice(
+                'Tasks plugin compatibility has been disabled because Tasks plugin is not detected.'
+            );
+        }
+
+        const uiInfo = getTasksCompatibilityUIInfo(this.app);
+        setting.setName(uiInfo.statusMessage).setDesc(uiInfo.detailMessage);
     }
 
     /**
-     * Creates the click-to-cycle override section.
-     * Off by default so plain clicks keep Obsidian's native [ ] <-> [x] toggle.
-     * When enabled, shows the cycle as one sequence - tap a state to reassign it
-     * via a scroll-snap picker (reordering is just reassigning a slot, so there's
-     * no separate drag/reorder UI), plus a "+ Add" button and delete on 3+ states.
+     * Renders the click-to-cycle editor into its settings row: the cycle as one
+     * sequence (state -> state -> ... -> + Add). Tapping a state opens a scroll-snap
+     * picker to reassign it (reordering is just reassigning a slot, so there's no
+     * separate drag/reorder UI); delete only appears at 3+ states.
      *
-     * Editor (Live Preview / Source mode) only, matching this plugin's current scope -
-     * Reading view keeps the default toggle regardless of this setting.
+     * Add/remove/open-picker rebuild just this editor (see rebuildCycleEditor), so
+     * the rest of the settings panel - and its scroll position - is never touched.
      */
-    private addCustomCycleSetting(): void {
-        new Setting(this.containerEl)
-            .setName('Custom checkbox cycle')
-            .setDesc('Override what clicking a checkbox cycles through, instead of the default unchecked \u2194 checked toggle.')
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.cycleEnabled)
-                .onChange(async (value) => {
-                    this.plugin.settings.cycleEnabled = value;
-                    await this.plugin.saveSettings();
-                    this.display(); // Show/hide the editor below
-                }));
+    private renderCycleEditor(setting: Setting): () => void {
+        setting.settingEl.addClass('checkbox-cycle-setting');
+        const container = setting.settingEl.createDiv({ cls: 'checkbox-cycle-editor' });
+        this.cycleContainerEl = container;
+        this.rebuildCycleEditor();
 
-        if (!this.plugin.settings.cycleEnabled) return;
+        return () => {
+            if (this.cycleContainerEl === container) this.cycleContainerEl = null;
+        };
+    }
 
-        const cycleContainer = this.containerEl.createDiv({ cls: 'checkbox-cycle-editor' });
-        this.cycleContainerEl = cycleContainer;
+    /** Re-renders only the cycle editor (sequence row + open picker, if any) */
+    private rebuildCycleEditor(): void {
+        const container = this.cycleContainerEl;
+        if (!container) return;
 
-        new Setting(cycleContainer)
-            .setName('Cycle')
-            .setDesc('Tap a state to change it. Tap + to add another. A state can only appear once in the cycle.')
-            .setHeading();
+        container.empty();
+        this.renderCycleSequence(container);
 
-        this.renderCycleSequence(cycleContainer);
-
-        // Re-open the picker if one was open before this re-render (e.g. after adding a state)
+        // Re-open the picker if one was open before this rebuild (e.g. after adding a state)
         if (this.openPickerIndex !== null && this.openPickerIndex < this.plugin.settings.cycleStates.length) {
-            this.renderCyclePicker(cycleContainer, this.openPickerIndex);
+            this.renderCyclePicker(container, this.openPickerIndex);
         }
     }
 
@@ -1926,7 +2114,7 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
 
         cycle.forEach((_, index) => {
             this.createCycleSlot(row, index);
-            row.createEl('span', { cls: 'checkbox-cycle-arrow', text: '\u2192' });
+            row.createSpan({ cls: 'checkbox-cycle-arrow', text: '\u2192' });
         });
 
         const addBtn = row.createEl('button', {
@@ -1934,19 +2122,36 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
             text: '+ Add',
             attr: { type: 'button' }
         });
-        addBtn.addEventListener('click', async () => {
-            const usedSymbols = new Set(this.plugin.settings.cycleStates);
-            const nextStyle = CHECKBOX_STYLES.find(s => !usedSymbols.has(s.symbol));
-            if (!nextStyle) {
-                new Notice('Every available style is already in this cycle');
-                return;
-            }
-
-            this.plugin.settings.cycleStates.push(nextStyle.symbol);
-            this.openPickerIndex = this.plugin.settings.cycleStates.length - 1;
-            await this.plugin.saveSettings();
-            this.display(); // Re-render, then auto-opens the picker for the new slot
+        addBtn.addEventListener('click', () => {
+            void this.addCycleState();
         });
+    }
+
+    /** Appends the next unused style to the cycle and opens its picker */
+    private async addCycleState(): Promise<void> {
+        const usedSymbols = new Set(this.plugin.settings.cycleStates);
+        const nextStyle = CHECKBOX_STYLES.find(s => !usedSymbols.has(s.symbol));
+        if (!nextStyle) {
+            new Notice('Every available style is already in this cycle');
+            return;
+        }
+
+        this.plugin.settings.cycleStates.push(nextStyle.symbol);
+        this.openPickerIndex = this.plugin.settings.cycleStates.length - 1;
+        await this.plugin.saveSettings();
+        this.rebuildCycleEditor(); // Re-render, then auto-opens the picker for the new slot
+    }
+
+    /** Removes the state at `index`, keeping any open picker pointed at the same logical slot */
+    private async removeCycleState(index: number): Promise<void> {
+        this.plugin.settings.cycleStates.splice(index, 1);
+        if (this.openPickerIndex === index) {
+            this.openPickerIndex = null;
+        } else if (this.openPickerIndex !== null && this.openPickerIndex > index) {
+            this.openPickerIndex -= 1; // Keep pointing at the same logical slot after the shift
+        }
+        await this.plugin.saveSettings();
+        this.rebuildCycleEditor();
     }
 
     /**
@@ -1963,17 +2168,9 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
                 text: '\u00d7',
                 attr: { type: 'button', 'aria-label': 'Remove this state' }
             });
-            removeBtn.addEventListener('click', async (event) => {
+            removeBtn.addEventListener('click', (event) => {
                 event.stopPropagation(); // Don't also trigger the chip's open/close click below
-
-                this.plugin.settings.cycleStates.splice(index, 1);
-                if (this.openPickerIndex === index) {
-                    this.openPickerIndex = null;
-                } else if (this.openPickerIndex !== null && this.openPickerIndex > index) {
-                    this.openPickerIndex -= 1; // Keep pointing at the same logical slot after the shift
-                }
-                await this.plugin.saveSettings();
-                this.display();
+                void this.removeCycleState(index);
             });
         }
 
@@ -1985,7 +2182,7 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
 
         const toggleOpen = () => {
             this.openPickerIndex = (this.openPickerIndex === index) ? null : index;
-            this.display();
+            this.rebuildCycleEditor();
         };
         chip.addEventListener('click', toggleOpen);
         chip.addEventListener('keydown', (event: KeyboardEvent) => {
@@ -2007,12 +2204,12 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
      * actual cause: the `markdown-source-view mod-cm6 cm-s-obsidian` classes needed
      * for per-symbol theming (themes key a symbol's icon/color off data-task on the
      * <li>) were applied directly to the chip's own flex container - and those same
-     * classes are exactly what a theme's own (likely !important) layout rules
+     * classes are exactly what a theme's own layout rules
      * target, which breaks the chip's own `display: flex; justify-content: center`
      * the same way it previously broke the ul/li. Fix: keep the theme classes off
      * the actual flex/centering container, and put them on an inner wrapper instead
-     * - one that gets neutralized to `display: contents` via inline !important,
-     * same technique already used on ul/li, so it stays in the ancestor chain for
+     * - one that gets neutralized to `display: contents` via a high-specificity
+     * stylesheet rule (see styles.css), same technique used on ul/li, so it stays in the ancestor chain for
      * theming purposes without contributing a box of its own.
      */
     private renderCycleChipContent(chip: HTMLElement, symbol: string): void {
@@ -2036,11 +2233,11 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
     }
 
     /**
-     * Forces the theme-class wrapper, the rendered ul/li, and the checkbox <input>
-     * itself into a centered, shrink-to-fit layout, all via inline !important (the
-     * only thing that reliably beats a theme's own !important stylesheet rules
-     * regardless of specificity). The <input>'s own margin reset matters as much as
-     * the ul/li display changes - see the comment above that line for why.
+     * Tags the theme-class wrapper, the rendered ul/li, and the checkbox <input> so
+     * styles.css can force them into a centered, shrink-to-fit layout. The rules
+     * live in the stylesheet (see the "Chip checkbox isolation" block there) rather
+     * than as inline styles; the <input>'s own margin reset matters as much as the
+     * ul/li display changes - see the comment above that rule for why.
      */
     private isolateChipCheckboxLayout(themeWrapper: HTMLElement, symbol: string): void {
         const ul = themeWrapper.querySelector('ul');
@@ -2054,35 +2251,12 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
 
         // The wrapper itself carries the theme classes purely so data-task theming
         // resolves on the li below - those same classes are what fight our chip's
-        // centering (see docstring above), so neutralize the wrapper's own box too.
-        themeWrapper.style.setProperty('display', 'contents', 'important');
-
-        // Remove the ul's own box entirely so its width/alignment can't matter -
-        // the li becomes a direct flex item of the chip instead
-        ul.style.setProperty('display', 'contents', 'important');
-
-        // Shrink the li to its content (just the checkbox - the rendered markup
-        // has no trailing <p>/text node to also hide)
-        li.style.setProperty('display', 'inline-flex', 'important');
-        li.style.setProperty('align-items', 'center', 'important');
-        li.style.setProperty('justify-content', 'center', 'important');
-        li.style.setProperty('width', 'auto', 'important');
-        li.style.setProperty('margin', '0', 'important');
-        li.style.setProperty('padding', '0', 'important');
-        li.style.setProperty('pointer-events', 'none', 'important'); // Clicks land on the chip itself
-
-        // The checkbox <input> itself carries a baked-in negative left margin from
-        // the theme (e.g. margin: 0 0 0 -22.5px), meant to pull the checkbox back
-        // into a normal task-list's marker/indent space. Since we've stripped that
-        // marker/indent entirely (ul/li collapsed via display: contents above), the
-        // same negative margin now just drags the checkbox off to the left instead.
-        // Our own stylesheet already resets this margin, but as a plain
-        // (non-!important) rule it loses to the theme's - same fix as ul/li: force
-        // it inline with !important, which nothing else can outrank.
-        const input = li.querySelector('input');
-        if (input) {
-            input.style.setProperty('margin', '0', 'important');
-        }
+        // centering (see renderCycleChipContent), so the stylesheet neutralizes the
+        // wrapper's own box too.
+        themeWrapper.addClass('checkbox-cycle-chip-wrapper');
+        ul.addClass('checkbox-cycle-chip-list');
+        li.addClass('checkbox-cycle-chip-item');
+        li.querySelector('input')?.addClass('checkbox-cycle-chip-checkbox');
     }
 
     /**
@@ -2108,7 +2282,7 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
         });
         doneBtn.addEventListener('click', () => {
             this.openPickerIndex = null;
-            this.display();
+            this.rebuildCycleEditor();
         });
 
         if (options.length === 0) {
@@ -2140,7 +2314,7 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
             }
 
             item.addEventListener('click', () => {
-                this.applyCyclePickerSelection(index, style.symbol, items, item, true);
+                void this.applyCyclePickerSelection(index, style.symbol, items, item, true);
             });
 
             items.push({ el: item, symbol: style.symbol });
@@ -2163,12 +2337,12 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
                         closest = entry;
                     }
                 }
-                this.applyCyclePickerSelection(index, closest.symbol, items, closest.el, false);
+                void this.applyCyclePickerSelection(index, closest.symbol, items, closest.el, false);
             }, 120);
         }, { passive: true });
 
         // Open already centered on the slot's current value, no scroll animation
-        requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
             const current = items.find(entry => entry.symbol === cycle[index]) ?? items[0];
             current.el.scrollIntoView({ block: 'center' });
             this.markCenteredPickerItem(items, current.el);
@@ -2177,8 +2351,8 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
 
     /**
      * Applies a picker selection: updates settings, the highlighted item, and the
-     * corresponding chip in the sequence row above - without a full display()
-     * re-render, so the picker stays open and scroll position isn't disturbed.
+     * corresponding chip in the sequence row above - without rebuilding the cycle
+     * editor, so the picker stays open and scroll position isn't disturbed.
      */
     private async applyCyclePickerSelection(
         index: number,
@@ -2212,248 +2386,57 @@ class CheckboxStyleSettingTab extends PluginSettingTab {
         items.forEach(entry => entry.el.toggleClass('is-centered', entry.el === selectedEl));
     }
 
-    /** Adds mobile-specific settings like haptic feedback */
-    private addMobileSettings(): void {
-        new Setting(this.containerEl)
-            .setName('Enable haptic feedback')
-            .setDesc('Provide haptic feedback when long pressing checkboxes on mobile.')
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.enableHapticFeedback)
+    /**
+     * Definition for one style's toggle. The name is plain text for settings
+     * search; the render callback swaps in the live-rendered checkbox preview.
+     */
+    private styleToggleDefinition(style: typeof CHECKBOX_STYLES[number]): SettingDefinition {
+        return {
+            name: `${style.description} [${style.symbol}]`,
+            render: (setting) => this.renderStyleToggle(setting, style)
+        };
+    }
+
+    /**
+     * Renders a toggle for an individual checkbox style, using Obsidian's markdown
+     * renderer for a visual preview of the actual checkbox (falls back to plain
+     * text if rendering fails). Returns a cleanup that releases the render child.
+     */
+    private renderStyleToggle(setting: Setting, style: typeof CHECKBOX_STYLES[number]): () => void {
+        const fallbackName = `${style.description} [${style.symbol}]`;
+        setting.settingEl.addClass('checkbox-style-toggle-row'); // Compact, vertically centered (see styles.css)
+
+        const nameContainer = createDiv();
+        nameContainer.className = 'setting-item-name markdown-source-view mod-cm6 cm-s-obsidian';
+
+        const renderChild = new MarkdownRenderChild(nameContainer);
+        this.plugin.addChild(renderChild);
+
+        const nameFragment = createFragment();
+        nameFragment.appendChild(nameContainer);
+        setting.setName(nameFragment);
+
+        MarkdownRenderer.render(this.app, `- [${style.symbol}] ${style.description}`, nameContainer, '', renderChild)
+            .catch(() => setting.setName(fallbackName));
+
+        setting.addToggle(toggle => {
+            this.styleToggles.set(style.symbol, toggle);
+            toggle
+                .setValue(this.plugin.settings.styles[style.symbol] ?? false)
                 .onChange(async (value) => {
-                    this.plugin.settings.enableHapticFeedback = value;
+                    this.plugin.settings.styles[style.symbol] = value;
+
+                    // Update internal state immediately for consistency
+                    const styleObj = this.plugin.checkboxStyles.find(s => s.symbol === style.symbol);
+                    if (styleObj) styleObj.enabled = value;
+
                     await this.plugin.saveSettings();
-                }));
-    }
-
-    /**
-     * Creates the checkbox style selection interface
-     * Groups styles into categories and provides visual previews
-     */
-    private addStyleToggles(): void {
-        new Setting(this.containerEl)
-            .setName('Choose which styles to show in the menu:')
-            .setHeading();
-
-        const toggleContainer = this.containerEl.createDiv({ cls: 'checkbox-style-toggles' });
-
-        // Organize styles into logical groups
-        this.addStyleCategory(toggleContainer, 'Basic', CHECKBOX_STYLES.slice(0, 6));   // Common task states
-        this.addStyleCategory(toggleContainer, 'Extras', CHECKBOX_STYLES.slice(6));     // Extended/specialized states
-
-        this.addResetButton(); // Convenience function to restore defaults
-    }
-
-    /**
-     * Creates the Advanced settings section (collapsible)
-     * 
-     * This section contains advanced/optional features that most users
-     * won't need to adjust. It's collapsed by default to avoid overwhelming
-     * users with too many options.
-     */
-    private addAdvancedSection(): void {
-        // Create collapsible section using Obsidian's standard pattern
-        const advancedSetting = new Setting(this.containerEl)
-            .setName('Advanced')
-            .setHeading()
-            .setClass('checkbox-style-menu-advanced-heading');
-
-        // Add collapsed class by default
-        advancedSetting.settingEl.addClass('checkbox-style-menu-collapsible');
-        
-        // Create the collapsible content container
-        const contentEl = this.containerEl.createDiv('checkbox-style-menu-collapsible-content');
-        
-        // Restore previous expanded state or default to collapsed
-        contentEl.style.display = this.isAdvancedExpanded ? 'block' : 'none';
-
-        // Toggle functionality
-        advancedSetting.settingEl.addEventListener('click', () => {
-            const isCollapsed = contentEl.style.display === 'none';
-            contentEl.style.display = isCollapsed ? 'block' : 'none';
-            advancedSetting.settingEl.toggleClass('is-collapsed', !isCollapsed);
-            this.isAdvancedExpanded = isCollapsed; // Track state
+                });
         });
 
-        // Set initial collapsed state
-        advancedSetting.settingEl.toggleClass('is-collapsed', !this.isAdvancedExpanded);
-
-        // Add the compatibility settings inside the collapsible content
-        this.addCompatibilitySettings(contentEl);
-    }
-
-    /**
-     * Adds Tasks plugin compatibility settings
-     * Now contained within the Advanced collapsible section
-     * Uses the compatibility module to get UI information
-     * 
-     * @param container - The container element to add settings to
-     */
-    private addCompatibilitySettings(container: HTMLElement): void {
-        // Subheading for plugin compatibility
-        new Setting(container)
-            .setName('Plugin Compatibility')
-            .setHeading();
-
-        // Validate compatibility settings using the compatibility module
-        const { wasChanged } = validateAndFixCompatibilitySettings(
-            this.plugin.settings,
-            this.app
-        );
-
-        // Show notice only in settings UI if changes were made (not on startup)
-        if (wasChanged) {
-            this.plugin.saveSettings();
-            new Notice(
-                'Tasks plugin compatibility has been disabled because Tasks plugin is not detected.'
-            );
-        }
-
-        // Get UI info from compatibility module
-        const uiInfo = getTasksCompatibilityUIInfo(this.app);
-
-        // Info box with status and details
-        const infoDiv = container.createDiv();
-        infoDiv.style.marginBottom = '1em';
-        infoDiv.style.padding = '12px';
-        infoDiv.style.border = '1px solid var(--background-modifier-border)';
-        infoDiv.style.borderRadius = '5px';
-        infoDiv.style.backgroundColor = 'var(--background-secondary)';
-        infoDiv.innerHTML = `
-            <p style="margin-top: 0;"><strong>${uiInfo.statusMessage}</strong></p>
-            <p style="margin-bottom: 0;">${uiInfo.detailMessage}</p>
-        `;
-
-        // Only show toggle when appropriate (determined by compatibility module)
-        if (uiInfo.showToggle) {
-            new Setting(container)
-                .setName('Enable Tasks plugin integration')
-                .setDesc('Allows Tasks to add done dates when a checkbox is marked complete via the Checkbox Style Menu.')
-                .addToggle(toggle => toggle
-                    .setValue(this.plugin.settings.enableTasksCompatibility)
-                    .onChange(async (value) => {
-                        this.plugin.settings.enableTasksCompatibility = value;
-                        await this.plugin.saveSettings();
-                        
-                        if (value) {
-                            new Notice('Tasks integration enabled!');
-                        } else {
-                            new Notice('Tasks integration disabled.');
-                        }
-                    }));
-        }
-    }
-
-    /**
-     * Creates a visually grouped section of style toggles
-     * Each category gets its own heading for better organization
-     */
-    private addStyleCategory(container: HTMLElement, categoryName: string, styles: typeof CHECKBOX_STYLES[number][]): void {
-        new Setting(container)
-            .setName(categoryName)
-            .setHeading();
-        styles.forEach(style => this.createStyleToggle(container, style));
-    }
-
-    /** Adds a button to reset all style selections to plugin defaults */
-    private addResetButton(): void {
-        new Setting(this.containerEl)
-            .setName('Reset all checkbox style selections to default')
-            .addButton(button => button
-                .setButtonText('Reset')
-                .onClick(async () => {
-                    this.plugin.settings.styles = { ...DEFAULT_SETTINGS.styles };
-                    await this.plugin.saveSettings();
-                    this.display(); // Refresh UI to show changes
-                    new Notice('Checkbox styles reset to default');
-                }));
-    }
-
-    /**
-     * Creates a dual-input control (slider + text field) for duration settings
-     * Provides immediate visual feedback and precise numeric control
-     */
-    private createDurationSetting(name: string, desc: string, key: keyof CheckboxStyleSettings, min: number, max: number): void {
-        const setting = new Setting(this.containerEl).setName(name).setDesc(desc);
-        
-        let sliderComponent!: SliderComponent;
-        let textComponent!: TextComponent;
-        
-        setting
-            .addSlider(slider => {
-                sliderComponent = slider;
-                return slider
-                    .setLimits(min, max, 50) // min, max, step
-                    .setValue(this.plugin.settings[key] as number)
-                    .setDynamicTooltip() // Shows current value while dragging
-                    .onChange(async (value) => {
-                        (this.plugin.settings[key] as number) = value;
-                        await this.plugin.saveSettings();
-                        textComponent.setValue(value.toString()); // Sync text input
-                    });
-            })
-            .addText(text => {
-                textComponent = text;
-                return text
-                    .setPlaceholder(key === 'longPressDuration' ? '350' : '500')
-                    .setValue((this.plugin.settings[key] as number).toString())
-                    .onChange(async (value) => {
-                        const numValue = parseInt(value);
-                        if (!isNaN(numValue) && numValue >= min && numValue <= max) {
-                            (this.plugin.settings[key] as number) = numValue;
-                            await this.plugin.saveSettings();
-                            sliderComponent.setValue(numValue); // Sync slider
-                        }
-                    });
-            });
-    }
-    
-    /**
-     * Creates a toggle control for an individual checkbox style
-     * Attempts to render the actual checkbox for visual preview, falls back to text if needed
-     */
-    private createStyleToggle(container: HTMLElement, style: typeof CHECKBOX_STYLES[number]): void {
-        try {
-            const setting = new Setting(container);
-            
-            // Create container for rendered markdown preview
-            const nameContainer = container.createDiv();
-            nameContainer.className = 'setting-item-name markdown-source-view mod-cm6 cm-s-obsidian';
-            
-            // Render actual checkbox using Obsidian's markdown system
-            const markdown = `- [${style.symbol}] ${style.description}`;
-            const renderChild = new MarkdownRenderChild(nameContainer);
-            this.plugin.addChild(renderChild);
-            
-            // Async rendering with fallback error handling
-            MarkdownRenderer.render(this.app, markdown, nameContainer, '', renderChild)
-                .then(() => {
-                    // Use rendered content as setting name
-                    const nameFragment = document.createDocumentFragment();
-                    nameFragment.appendChild(nameContainer);
-                    
-                    setting.setName(nameFragment);
-                    setting.addToggle(toggle => toggle
-                        .setValue(this.plugin.settings.styles[style.symbol] ?? false)
-                        .onChange(async (value) => {
-                            this.plugin.settings.styles[style.symbol] = value;
-                            
-                            // Update internal state immediately for consistency
-                            const styleObj = this.plugin.checkboxStyles.find(s => s.symbol === style.symbol);
-                            if (styleObj) styleObj.enabled = value;
-                            
-                            await this.plugin.saveSettings();
-                        }));
-                });
-        } catch {
-            // Fallback: simple text-based toggle if markdown rendering fails
-            new Setting(container)
-                .setName(`${style.description} [${style.symbol}]`)
-                .addToggle(toggle => toggle
-                    .setValue(this.plugin.settings.styles[style.symbol] ?? false)
-                    .onChange(async (value) => {
-                        this.plugin.settings.styles[style.symbol] = value;
-                        await this.plugin.saveSettings();
-                    }));
-        }
+        return () => {
+            this.plugin.removeChild(renderChild);
+            this.styleToggles.delete(style.symbol);
+        };
     }
 }

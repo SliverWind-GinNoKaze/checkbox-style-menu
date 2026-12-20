@@ -1,9 +1,9 @@
 
 # Checkbox Style Menu
 
-Provides an intuitive menu for quickly changing checkbox styles in [Obsidian](https://obsidian.md)
+[![Latest release](https://img.shields.io/github/v/release/ReticentEclectic/checkbox-style-menu)](https://github.com/ReticentEclectic/checkbox-style-menu/releases/latest) [![Downloads](https://img.shields.io/github/downloads/ReticentEclectic/checkbox-style-menu/total)](https://github.com/ReticentEclectic/checkbox-style-menu/releases) [![License](https://img.shields.io/github/license/ReticentEclectic/checkbox-style-menu)](LICENSE) ![Obsidian](https://img.shields.io/badge/Obsidian-%3E%3D1.4.4-7C3AED) [![Build](https://img.shields.io/github/actions/workflow/status/ReticentEclectic/checkbox-style-menu/release.yml)](https://github.com/ReticentEclectic/checkbox-style-menu/actions) [![Stars](https://img.shields.io/github/stars/ReticentEclectic/checkbox-style-menu?style=social)](https://github.com/ReticentEclectic/checkbox-style-menu/stargazers) [![Open issues](https://img.shields.io/github/issues/ReticentEclectic/checkbox-style-menu)](https://github.com/ReticentEclectic/checkbox-style-menu/issues) [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20me-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/ReticentEclectic)
 
-This fork retains ReticentEclectic's original plugin and license. Version 1.4.1 merges upstream 1.4.0 while retaining reading-view menus and stale menu/overlay fixes. See [validation and known limits](VALIDATION.md).
+Provides an intuitive menu for quickly changing checkbox styles in [Obsidian](https://obsidian.md)
 
 ![Style Change Demo](https://github.com/user-attachments/assets/99900dee-997c-443f-a554-283395572d46)
 
@@ -74,6 +74,8 @@ Choose your preferred method in settings:
 - **Right-click**: Right-click a checkbox to open the menu
 - **Hotkey**: Assign a custom keyboard shortcut in **Settings → Hotkeys**
 
+Long-press and right-click work in Live Preview and Reading mode. The hotkey works while editing.
+
 ### Cycling Without the Menu
 
 The **Cycle checkbox status** command works like Obsidian's built-in **Toggle checkbox status**, but follows your [custom checkbox cycle](#custom-checkbox-cycle) when it's enabled. Bind it in **Settings → Hotkeys** for keyboard-only use.
@@ -126,16 +128,14 @@ By default, clicking a checkbox toggles between unchecked (`[ ]`) and checked (`
 
 Clicking a checkbox now steps through your states in order, wrapping back to the first state after the last.
 
-**Note:** The custom cycle applies in Live Preview and Reading view. With the setting disabled, ordinary clicks keep Obsidian's native toggle behavior.
-
-**Tasks plugin users:** if a state you choose already means something else to the Tasks plugin (or another checkbox-aware plugin), double-check that your custom cycle doesn't conflict with it.
+The custom click cycle applies in Live Preview and Reading mode.
 
 ## Compatibility
 
-- **Obsidian Version**: Requires Obsidian 1.4.4 or later
+- **Obsidian Version**: Requires Obsidian 1.13.0 or later
 - **Platforms**: Desktop and Mobile
 - **Note Types**: Works with any note containing markdown checkboxes
-- **Views**: Long-press and right-click menus work in Live Preview and Reading view. Raw Source mode has no rendered checkbox targets. The cursor hotkey requires a Live Preview checkbox.
+- **Modes**: Supports Live Preview and Reading mode in ordinary Markdown notes. The menu hotkey requires an editor cursor.
 - **Requires Compatible Theme:** Any theme that adds checkbox styles (e.g. [Minimal](https://github.com/kepano/obsidian-minimal) or [Things](https://github.com/colineckert/obsidian-things))
 
 ## Third-Party Plugin Compatibility
