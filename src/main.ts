@@ -1,4 +1,4 @@
-import { Plugin, MarkdownRenderer, MarkdownRenderChild, MarkdownPostProcessorContext, TFile, PluginSettingTab, App, Setting, ToggleComponent, SettingDefinition, SettingDefinitionItem, Editor, MarkdownView, MarkdownFileInfo, setTooltip, Platform, Notice, debounce } from 'obsidian';
+import { Plugin, MarkdownRenderer, MarkdownRenderChild, MarkdownPostProcessorContext, TFile, PluginSettingTab, App, Setting, ToggleComponent, SettingDefinition, SettingDefinitionItem, Editor, MarkdownView, MarkdownFileInfo, Platform, Notice, debounce } from 'obsidian';
 import { EditorView, ViewPlugin } from '@codemirror/view';
 import { StateField, StateEffect } from '@codemirror/state';
 import { createPopper, Instance as PopperInstance, Placement } from '@popperjs/core';
@@ -608,16 +608,32 @@ class CheckboxStyleWidget {
         await MarkdownRenderer.render(this.plugin.app, markdown, this.menuElement, '', renderChild);
         if (this.destroyed) return;
 
-        // Add metadata and tooltips to each rendered list item
+        // Create bottom status footer (left: status meaning, right: [symbol])
+        const footer = this.menuElement.createDiv({ cls: 'checkbox-style-menu-footer' });
+        const footerLabel = footer.createSpan({ cls: 'checkbox-style-menu-footer-label' });
+        const footerSymbol = footer.createSpan({ cls: 'checkbox-style-menu-footer-symbol' });
+        const setFooter = (style: { symbol: string; description: string }) => {
+            footerLabel.textContent = style.description;
+            footerSymbol.textContent = `[${style.symbol}]`;
+        };
+        const currentSymbol = this.access.read();
+        const defaultStyle = enabledStyles.find(s => s.symbol === currentSymbol) ?? enabledStyles[0];
+        if (defaultStyle) setFooter(defaultStyle);
+
+        // Add metadata and hover/focus handlers to each rendered list item
         this.menuElement?.querySelectorAll('li').forEach((li, index) => {
+            const style = enabledStyles[index];
             li.setAttribute('data-style-index', index.toString()); // For click handling
             li.setAttribute('role', 'menuitem'); // Accessibility
             li.setAttribute('tabindex', '0');     // Keyboard navigation
-            
-            // Show descriptive tooltip on hover
-            setTooltip(li, enabledStyles[index].description, {
-                placement: Platform.isMobile ? 'top' : 'right'
-            });
+            li.setAttribute('aria-label', `${style.description} [${style.symbol}]`);
+
+            li.addEventListener('mouseenter', () => setFooter(style));
+            li.addEventListener('focus', () => setFooter(style));
+        });
+
+        this.menuElement.addEventListener('mouseleave', () => {
+            if (defaultStyle) setFooter(defaultStyle);
         });
     }
 
@@ -1009,6 +1025,7 @@ class InteractionHandler {
      * it's known whether this turned into a long-press rather than a plain tap/click.
      */
     private handleCyclePress(event: MouseEvent | TouchEvent) {
+        if (!event.isTrusted) return;
         if (!this.plugin.settings.cycleEnabled) return;
         if ('button' in event && event.button !== 0) return; // Left click only; leave right-click to handleContextMenu
 
@@ -1023,6 +1040,8 @@ class InteractionHandler {
 
     /** Suppresses the trailing click's default action, mirroring the preemption above */
     private handleCycleClickSuppress(event: MouseEvent) {
+        // Never suppress synthetic clicks (e.g. Tasks plugin compatibility via applyStyleViaClick)
+        if (!event.isTrusted) return;
         if (!this.plugin.settings.cycleEnabled) return;
 
         const target = event.target as HTMLElement;
@@ -1233,6 +1252,13 @@ class InteractionHandler {
     }
 }
 
+interface ResolvedReadingTask {
+    file: TFile;
+    line: number;
+    original: string;
+    checkbox: HTMLElement;
+}
+
 class ReadingCheckboxHandler extends MarkdownRenderChild {
     private abort = new AbortController();
     private timer: number | null = null;
@@ -1240,46 +1266,56 @@ class ReadingCheckboxHandler extends MarkdownRenderChild {
     private suppressClick = false;
     private nativeClick = false;
     private selectionGuard: AbortController | null = null;
+    private guardElements: HTMLElement[] = [];
     private widget: CheckboxStyleWidget | null = null;
 
-    constructor(container: HTMLElement, private plugin: CheckboxStyleMenuPlugin,
-        private file: TFile, private line: number, private original: string,
-        private checkbox: HTMLInputElement) { super(container); }
+    constructor(
+        container: HTMLElement,
+        private plugin: CheckboxStyleMenuPlugin,
+        private ctx: MarkdownPostProcessorContext
+    ) {
+        super(container);
+    }
 
     onload() {
         const root = this.containerEl;
         const signal = this.abort.signal;
-        const inReadingView = () => Boolean(this.checkbox.closest('.markdown-preview-view')) &&
-            !this.checkbox.closest('.checkbox-style-menu-widget, .block-language-tasks');
         const menuEnabled = () => this.plugin.settings.triggerMethod !== 'right-click';
-        const show = (trigger: 'long-press' | 'right-click') => {
-            const current = taskMarker(this.original)?.symbol;
-            if (!current || !inReadingView()) return;
+        const show = (checkbox: HTMLElement, trigger: 'long-press' | 'right-click') => {
+            const resolved = this.resolveTarget(checkbox);
+            if (!resolved) return;
             if (trigger === 'long-press') this.suppressClick = true;
             if (this.plugin.settings.enableHapticFeedback) triggerHapticFeedback(75);
             this.widget?.destroy();
+            let currentOriginal = resolved.original;
             const access: CheckboxAccess = {
-                container: this.checkbox.closest('.markdown-preview-view') as HTMLElement ?? root,
-                read: () => taskMarker(this.original)?.symbol ?? null,
-                write: symbol => this.change(symbol),
-                click: () => this.clickNativeCheckbox(),
+                container: checkbox.closest('.markdown-preview-view') as HTMLElement ?? root,
+                read: () => taskMarker(currentOriginal)?.symbol ?? null,
+                write: async symbol => {
+                    const updated = await this.change({ ...resolved, original: currentOriginal }, symbol);
+                    if (updated !== null) currentOriginal = updated;
+                },
+                click: () => this.clickNativeCheckbox({ ...resolved, original: currentOriginal }),
                 hide: () => { this.widget?.destroy(); this.widget = null; }
             };
-            this.widget = new CheckboxStyleWidget(this.plugin, this.checkbox, trigger, access);
+            this.widget = new CheckboxStyleWidget(this.plugin, checkbox, trigger, access);
             void this.widget.show();
         };
-        const begin = (target: EventTarget | null, x: number, y: number, isTouch = false) => {
-            if (target !== this.checkbox || !inReadingView() || !menuEnabled()) return;
+        const begin = (event: Event, x: number, y: number, isTouch = false) => {
+            const checkbox = this.checkboxFromEvent(event);
+            if (!checkbox || !menuEnabled()) return;
             this.release();
             this.suppressClick = false;
             this.start = { x, y };
-            if (isTouch && Platform.isIosApp) this.guardSelection();
-            this.timer = window.setTimeout(() => show('long-press'),
+            if (isTouch && Platform.isIosApp) this.guardSelection(checkbox);
+            this.timer = window.setTimeout(() => show(checkbox, 'long-press'),
                 isTouch ? this.plugin.settings.touchLongPressDuration : this.plugin.settings.longPressDuration);
         };
-        root.addEventListener('mousedown', e => { if (e.button === 0) begin(e.target, e.clientX, e.clientY); }, { signal, capture: true });
+        root.addEventListener('mousedown', e => {
+            if (e.isTrusted && e.button === 0) begin(e, e.clientX, e.clientY);
+        }, { signal, capture: true });
         root.addEventListener('touchstart', e => {
-            if (e.touches.length === 1) begin(e.target, e.touches[0].clientX, e.touches[0].clientY, true);
+            if (e.touches.length === 1) begin(e, e.touches[0].clientX, e.touches[0].clientY, true);
             else this.release();
         }, { signal, capture: true, passive: true });
         root.addEventListener('touchmove', e => {
@@ -1297,11 +1333,13 @@ class ReadingCheckboxHandler extends MarkdownRenderChild {
         }, { signal, capture: true, passive: false });
         root.addEventListener('touchcancel', () => this.release(), { signal, capture: true });
         root.addEventListener('contextmenu', e => {
-            if (e.target !== this.checkbox || !inReadingView() || this.plugin.settings.triggerMethod === 'long-press') return;
-            e.preventDefault(); e.stopImmediatePropagation(); this.release(); show('right-click');
+            const checkbox = this.checkboxFromEvent(e);
+            if (!checkbox || this.plugin.settings.triggerMethod === 'long-press') return;
+            e.preventDefault(); e.stopImmediatePropagation(); this.release(); show(checkbox, 'right-click');
         }, { signal, capture: true });
         root.addEventListener('click', e => {
-            if (e.target !== this.checkbox || !inReadingView() || this.nativeClick) return;
+            const checkbox = this.checkboxFromEvent(e);
+            if (!checkbox || !e.isTrusted || this.nativeClick) return;
             if (this.suppressClick) {
                 e.preventDefault();
                 e.stopImmediatePropagation();
@@ -1309,17 +1347,50 @@ class ReadingCheckboxHandler extends MarkdownRenderChild {
                 return;
             }
             if (!this.plugin.settings.cycleEnabled || this.plugin.settings.cycleStates.length < 2) return;
+            const resolved = this.resolveTarget(checkbox);
+            const current = resolved ? taskMarker(resolved.original)?.symbol : null;
+            if (!resolved || !current) return;
             e.preventDefault(); e.stopImmediatePropagation();
-            const current = taskMarker(this.original)?.symbol;
-            if (current) void this.change(getNextCycleSymbol(current, this.plugin.settings.cycleStates));
+            void this.change(resolved, getNextCycleSymbol(current, this.plugin.settings.cycleStates));
         }, { signal, capture: true });
     }
 
+    private checkboxFromEvent(event: Event): HTMLElement | null {
+        const target = event.target;
+        const win = this.containerEl.ownerDocument.defaultView;
+        if (!win || !(target instanceof win.HTMLElement)) return null;
+        if (!target.matches('.task-list-item-checkbox') || target.closest('.checkbox-style-menu-widget, .block-language-tasks')) {
+            return null;
+        }
+        return target.closest('.markdown-preview-view') ? target : null;
+    }
+
+    private resolveTarget(checkbox: HTMLElement): ResolvedReadingTask | null {
+        const file = this.plugin.app.vault.getAbstractFileByPath(this.ctx.sourcePath);
+        if (!(file instanceof TFile) || file.extension !== 'md') return null;
+        const li = checkbox.closest('li');
+        const section = (li ? this.ctx.getSectionInfo(li) : null)
+            ?? this.ctx.getSectionInfo(checkbox)
+            ?? this.ctx.getSectionInfo(this.containerEl);
+        if (!section) return null;
+        const itemLine = li?.getAttribute('data-line') ?? null;
+        const offset = itemLine !== null && /^\d+$/.test(itemLine)
+            ? itemLine
+            : checkbox.getAttribute('data-line');
+        const snapshot = section.text.split('\n');
+        const line = resolveTaskLine(snapshot, section, offset, snapshot);
+        if (line === null) return null;
+        const original = snapshot[line];
+        if (original === undefined) return null;
+        return { file, line, original, checkbox };
+    }
+
     // Adapted from Alexander Kramarev's selection guard in PR #5.
-    private guardSelection() {
-        const line = this.containerEl;
+    private guardSelection(checkbox: HTMLElement) {
+        const line = checkbox.closest<HTMLElement>('li.task-list-item') ?? this.containerEl;
         line.addClass('checkbox-style-menu-native-gesture-guard');
-        this.checkbox.addClass('checkbox-style-menu-native-gesture-guard');
+        checkbox.addClass('checkbox-style-menu-native-gesture-guard');
+        this.guardElements = [line, checkbox];
         this.selectionGuard = new AbortController();
         const { signal } = this.selectionGuard;
         const belongsToTask = (node: Node | null) => {
@@ -1348,26 +1419,26 @@ class ReadingCheckboxHandler extends MarkdownRenderChild {
         new Notice('This task changed. Reopen the note and try again.', 2500);
     }
 
-    private findOpenSourceView(): MarkdownView | undefined {
+    private findOpenSourceView(file: TFile): MarkdownView | undefined {
         return this.plugin.app.workspace.getLeavesOfType('markdown')
             .map(leaf => leaf.view)
             .find((view): view is MarkdownView =>
-                view instanceof MarkdownView && view.file === this.file && view.getMode() === 'source'
+                view instanceof MarkdownView && view.file === file && view.getMode() === 'source'
             );
     }
 
-    private async clickNativeCheckbox() {
-        const previous = this.original;
-        const sourceView = this.findOpenSourceView();
+    private async clickNativeCheckbox(target: ResolvedReadingTask) {
+        const previous = target.original;
+        const sourceView = this.findOpenSourceView(target.file);
         if (sourceView) {
-            if (sourceView.editor.getLine(this.line) !== previous.replace(/\r$/, '')) {
+            if (sourceView.editor.getLine(target.line) !== previous.replace(/\r$/, '')) {
                 this.staleTaskNotice();
                 return;
             }
         } else {
-            const data = await this.plugin.app.vault.read(this.file).catch(() => null);
-            if (this.abort.signal.aborted || !this.checkbox.isConnected) return;
-            if (data?.split('\n')[this.line] !== previous) {
+            const data = await this.plugin.app.vault.read(target.file).catch(() => null);
+            if (this.abort.signal.aborted || !target.checkbox.isConnected) return;
+            if (data?.split('\n')[target.line] !== previous) {
                 this.staleTaskNotice();
                 return;
             }
@@ -1375,44 +1446,49 @@ class ReadingCheckboxHandler extends MarkdownRenderChild {
 
         this.nativeClick = true;
         try {
-            this.checkbox.click();
+            target.checkbox.click();
         } finally {
             this.nativeClick = false;
         }
     }
 
-    private async change(symbol: string) {
-        const previous = this.original;
+    private async change(target: ResolvedReadingTask, symbol: string): Promise<string | null> {
+        const previous = target.original;
         const updated = replaceTaskSymbol(previous, 0, previous, symbol);
-        if (updated === previous) return;
+        if (updated === previous) return null;
 
         // Prefer an open source/Live Preview editor so unsaved edits are never overwritten.
-        const sourceView = this.findOpenSourceView();
+        const sourceView = this.findOpenSourceView(target.file);
         if (sourceView) {
-            const currentLine = sourceView.editor.getLine(this.line);
+            const currentLine = sourceView.editor.getLine(target.line);
             if (currentLine !== previous.replace(/\r$/, '')) {
                 this.staleTaskNotice();
-                return;
+                return null;
             }
             const marker = taskMarker(currentLine);
-            if (!marker) return;
+            if (!marker) return null;
             sourceView.editor.replaceRange(
                 symbol,
-                { line: this.line, ch: marker.offset },
-                { line: this.line, ch: marker.offset + 1 }
+                { line: target.line, ch: marker.offset },
+                { line: target.line, ch: marker.offset + 1 }
             );
-            this.original = updated;
-            return;
+            return updated;
         }
 
         let stale = false;
-        const result = await this.plugin.app.vault.process(this.file, data => {
-            stale = data.split('\n')[this.line] !== previous;
-            return stale ? data : replaceTaskSymbol(data, this.line, previous, symbol);
+        const result = await this.plugin.app.vault.process(target.file, data => {
+            stale = data.split('\n')[target.line] !== previous;
+            return stale ? data : replaceTaskSymbol(data, target.line, previous, symbol);
         }).catch(() => null);
-        if (stale) this.staleTaskNotice();
-        else if (result === null) new Notice('Could not update this task.', 2500);
-        else this.original = updated;
+        if (stale) {
+            this.staleTaskNotice();
+            return null;
+        }
+        if (result === null) {
+            new Notice('Could not update this task.', 2500);
+            return null;
+        }
+        return updated;
     }
 
     private release() {
@@ -1422,15 +1498,17 @@ class ReadingCheckboxHandler extends MarkdownRenderChild {
         if (!this.selectionGuard) return;
         this.selectionGuard.abort();
         this.selectionGuard = null;
-        this.containerEl.removeClass('checkbox-style-menu-native-gesture-guard');
-        this.checkbox.removeClass('checkbox-style-menu-native-gesture-guard');
+        for (const el of this.guardElements) {
+            el.removeClass('checkbox-style-menu-native-gesture-guard');
+        }
+        this.guardElements = [];
     }
 
     onunload() {
         this.release();
         this.abort.abort();
         this.widget?.destroy();
-        this.plugin.releaseReadingCheckbox(this.checkbox, this);
+        this.plugin.releaseReadingCheckbox(this.containerEl, this);
     }
 }
 
@@ -1486,37 +1564,12 @@ export default class CheckboxStyleMenuPlugin extends Plugin {
         this.registerCommands();          // Register hotkey commands
     }
 
-    private async processReadingCheckboxes(el: HTMLElement, ctx: MarkdownPostProcessorContext) {
-        // Sections may be rendered in a staging container. Check the view when
-        // handling an interaction, after Obsidian has attached the checkbox.
-        const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
-        if (!(file instanceof TFile) || file.extension !== 'md') return;
-        const tasks = [...el.querySelectorAll<HTMLElement>('li.task-list-item')];
-        if (!tasks.length) return;
-        let lines: string[];
-        try { lines = (await this.app.vault.cachedRead(file)).split('\n'); }
-        catch { return; } // The note may have been removed while the preview rendered.
-        const snapshots = new Map<string, string[]>();
-        for (const li of tasks) {
-            if (li.closest('.checkbox-style-menu-widget, .block-language-tasks')) continue;
-            const checkbox = li.querySelector<HTMLInputElement>(':scope > input.task-list-item-checkbox, :scope > p > input.task-list-item-checkbox');
-            if (!checkbox) continue;
-            this.readingHandlers.get(checkbox)?.unload();
-            const section = ctx.getSectionInfo(li) ?? ctx.getSectionInfo(el);
-            if (!section) continue;
-            const itemLine = li.getAttribute('data-line');
-            const offset = itemLine !== null && /^\d+$/.test(itemLine) ? itemLine : checkbox.getAttribute('data-line');
-            let snapshot = snapshots.get(section.text);
-            if (!snapshot) {
-                snapshot = section.text.split('\n');
-                snapshots.set(section.text, snapshot);
-            }
-            const line = resolveTaskLine(lines, section, offset, snapshot);
-            if (line === null) continue;
-            const handler = new ReadingCheckboxHandler(li, this, file, line, lines[line], checkbox);
-            this.readingHandlers.set(checkbox, handler);
-            ctx.addChild(handler);
-        }
+    private processReadingCheckboxes(el: HTMLElement, ctx: MarkdownPostProcessorContext) {
+        if (!el.querySelector('.task-list-item-checkbox') || el.closest('.checkbox-style-menu-widget, .block-language-tasks')) return;
+        this.readingHandlers.get(el)?.unload();
+        const handler = new ReadingCheckboxHandler(el, this, ctx);
+        this.readingHandlers.set(el, handler);
+        ctx.addChild(handler);
     }
 
     /**
