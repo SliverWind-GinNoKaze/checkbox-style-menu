@@ -997,13 +997,18 @@ class InteractionHandler {
         const { signal } = this.abortController;
 
         if (Platform.isMobile) {
-            this.view.dom.addEventListener('touchstart', (event) => this.handleTouchStart(event), { signal, passive: false });
+            this.view.dom.addEventListener('touchstart', (event) => this.handleTouchStart(event), { signal, capture: true, passive: false });
             this.view.dom.addEventListener('touchend', () => this.handleTouchEnd(), { signal, passive: false });
+            this.view.dom.addEventListener('touchcancel', () => {
+                this.clearTimer();
+                this.state.lastTarget = null;
+                this.state.cycleTarget = null;
+            }, { signal });
             this.view.dom.addEventListener('touchmove', (event) => this.handleTouchMove(event), { signal, passive: false });
         } else {
-            this.view.dom.addEventListener('mousedown', (event) => this.handleMouseDown(event), { signal });
-            this.view.dom.addEventListener('mouseup', () => this.handleMouseUp(), { signal });
-            this.view.dom.addEventListener('contextmenu', (event) => this.handleContextMenu(event), { signal });
+            this.view.dom.addEventListener('mousedown', (event) => this.handleMouseDown(event), { signal, capture: true });
+            this.view.dom.addEventListener('mouseup', () => this.handleMouseUp(), { signal, capture: true });
+            this.view.dom.addEventListener('contextmenu', (event) => this.handleContextMenu(event), { signal, capture: true });
         }
 
         // Click-to-cycle: Obsidian wires its native checkbox toggle to 'mousedown'/'touchstart'
@@ -1052,12 +1057,19 @@ class InteractionHandler {
         event.stopPropagation();
     }
 
+    private posForCheckbox(target: HTMLElement): number | null {
+        if (!target.isConnected || !this.view.dom.contains(target)) return null;
+        const pos = this.view.posAtDOM(target.closest('.cm-line') ?? target);
+        if (pos === null || pos < 0 || pos > this.view.state.doc.length) return null;
+        return pos;
+    }
+
     /** Writes the next symbol in the configured cycle for the given checkbox */
     private applyCycleStep(target: HTMLElement) {
         const cycle = this.plugin.settings.cycleStates;
 
-        const pos = this.view.posAtDOM(target);
-        if (pos === null || pos < 0 || pos > this.view.state.doc.length) return;
+        const pos = this.posForCheckbox(target);
+        if (pos === null) return;
 
         const line = this.view.state.doc.lineAt(pos);
         const marker = taskMarker(line.text);
@@ -1087,8 +1099,8 @@ class InteractionHandler {
      * Delegates to the centralized menu trigger method
      */
     private handleLongPress(target: HTMLElement) {
-        const pos = this.view.posAtDOM(target);
-        if (pos === null || pos < 0 || pos > this.view.state.doc.length) return;
+        const pos = this.posForCheckbox(target);
+        if (pos === null) return;
 
         // If the click-cycle also armed for this same press, mark it as a long-press
         // so the release handler doesn't also apply a cycle step on top of the menu.
@@ -1128,8 +1140,8 @@ class InteractionHandler {
             this.clearTimer();
             this.state.lastTarget = null;
             
-            const pos = this.view.posAtDOM(target);
-            if (pos === null || pos < 0 || pos > this.view.state.doc.length) return;
+            const pos = this.posForCheckbox(target);
+            if (pos === null) return;
             
             // Trigger with right-click method
             this.plugin.showCheckboxMenu(this.view, target, pos, 'right-click');
